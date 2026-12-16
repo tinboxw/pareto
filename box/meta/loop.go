@@ -1,170 +1,96 @@
+// Package meta runs periodic callbacks and tick-driven state machines.
 package meta
 
 import (
-	log "github.com/sirupsen/logrus"
+	"sync"
 	"time"
+
+	"github.com/sirupsen/logrus"
 )
 
-// LoopRunHook defines loop lifecycle callbacks.
-// for ref, see http://docs.libuv.org/en/v1.x/loop.html
+var metaLog = logrus.WithField("component", "meta")
+
+// LoopRunHook supplies callbacks for one run. Only Working is required.
 type LoopRunHook struct {
-	// optional, called, once, before the underlying loop starts
-	BeforeRun func() error
-
-	// mandatory, called periodically based on the configured ticks
-	Working func() error
-
-	// optional, called periodically based on the configured ticks or suppressed if set to nil
-	Stalling func() error
-
-	// optional, called, once, before the underlying loop quits
+	BeforeRun  func() error
+	Working    func() error
+	Stalling   func() error
 	BeforeQuit func() error
 }
 
-// LoopConfig loop configuration, all options have default values except CbWork
+// LoopConfig controls the timer and callback cadence.
 type LoopConfig struct {
-	// Tick defines clock pulse base precision/resolution of a time-wheel loop in milliseconds.
-	// Zero value means the default(1000 ms).
-	Tick uint32
-
-	// Work defines the tick count of work check interval.
-	// Zero value means the default(1 tick).
-	Work uint32
-
-	// Idle defines the tick count of idle check interval.
-	// Zero value means the default(1 tick).
-	Idle uint32
-
-	// #ticks after which the loop will be terminated,
-	// set to 0 as disabling auto termination
-	// Quit uint32
-
-	// Sync, if set to false, hook functions provided by Run
-	// will be executed in another go routine, i.e. asynchronously.
-	//
-	// It's false by default.
-	Sync bool
-
-	// BailOnError, if set to true, tells the loop manager to break the underlying loop
-	// when error is returned by user hooks, otherwise, the loop continues to next iteration.
-	//
-	// It's false by default.
-	BailOnError bool
+	Tick        uint32 // Tick duration in milliseconds. Zero selects one second.
+	Work        uint32 // Ticks between Working calls. Zero runs on every tick.
+	Idle        uint32 // Ticks between Stalling calls. Zero runs on every tick.
+	Sync        bool   // Run callbacks in the calling goroutine.
+	BailOnError bool   // End the loop on the first callback error.
 }
 
-// Loop interface exposed
+// Loop runs periodic callbacks. Configure it before calling Run.
 type Loop interface {
-	// Name returns name of the loop.
 	Name() string
-
-	// Conf configure the loop with the given configuration.
-	// This methods should be called before Run and not be called
-	// after the loop is running.
 	Conf(conf LoopConfig) bool
-
-	// Run starts the loop with the provided hooks.
-	//
-	// NOTE: Run is not re-entrant and must not be called within a callback.
-	// When the loop is configured to run in async mode,
-	// hook functions must be guaranteed to be goroutine-safe.
 	Run(hooks LoopRunHook)
-
-	// Alive returns true if loop is running.
 	Alive() bool
-
-	// Stopped returns true if loop is stopped.
 	Stopped() bool
-
-	// Stop acts the same as Quit except that
-	// it waits until the loop quits.
 	Stop()
-
-	// Quit stops the internal timer,
-	// closes channels, clears all states.
 	Quit()
 }
 
+// LoopConf names the configuration accepted by Loop.Conf.
 type LoopConf = LoopConfig
+
+// LoopHooks names the callbacks accepted by Loop.Run.
 type LoopHooks = LoopRunHook
 
-// NewLoop creates a new loop object with the given name and conf.
+// NewLoop creates an idle loop. Each run owns its ticker and completion signal.
 func NewLoop(name string, conf LoopConfig) Loop {
-	ticks := time.Millisecond * 1000
-
-	if conf.Tick != 0 {
-		ticks = time.Millisecond * time.Duration(conf.Tick)
-	}
-
-	return &TimeWheelLoop{
-		name:  name,
-		state: initialized,
-		conf:  conf,
-		tick:  time.NewTicker(ticks),
-		// quit:  make(chan struct{}),
-		// wait:  make(chan struct{}),
-	}
+	return &TimeWheelLoop{name: name, conf: conf}
 }
 
-const (
-	initialized uint32 = iota
-	configured
-	running
-	stopping
-	stopped
-)
-
-// TimeWheelLoop provides a simple breakable loop impl.
+// TimeWheelLoop runs hooks at multiples of a shared tick.
 type TimeWheelLoop struct {
-	name  string
-	state uint32
-	conf  LoopConfig
-	tick  *time.Ticker
-	quit  chan struct{}
-	wait  chan struct{}
+	name       string
+	mu         sync.Mutex
+	conf       LoopConfig
+	quit, done chan struct{}
+	stopped    bool
 }
 
-// Name returns name of the loop.
+// Name returns the loop name.
 func (l *TimeWheelLoop) Name() string {
 	return l.name
 }
 
-// Conf configure the loop with the given configuration.
-// This methods should be called before Run and not be called
-// after the loop is running.
+// Conf updates the configuration before Run.
 func (l *TimeWheelLoop) Conf(conf LoopConfig) bool {
-	l.conf = conf
-
-	if conf.Tick != 0 {
-		l.tick.Reset(time.Millisecond * time.Duration(conf.Tick))
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.done != nil {
+		return false
 	}
-
-	l.state = configured
-
+	l.conf, l.stopped = conf, false
 	return true
 }
 
-// Run starts the loop with the provided hooks.
-//
-// NOTE: Run is not re-entrant and must not be called within a callback.
-// When the loop is configured to run in async mode,
-// hook functions must be guaranteed to be goroutine-safe.
+// Run starts sequential callbacks. Use Quit to request shutdown from a hook.
 func (l *TimeWheelLoop) Run(hooks LoopRunHook) {
-	if l.Alive() {
-		log.Warnf("loop %s alreay started", l.name)
-		return
-	}
-
 	if hooks.Working == nil {
-		log.Errorf("loop %s has not provide main callback func yet", l.name)
+		metaLog.WithField("loop", l.name).Error("loop callback missing")
 		return
 	}
+	l.mu.Lock()
+	if l.done != nil {
+		l.mu.Unlock()
+		metaLog.WithField("loop", l.name).Warn("loop already started")
+		return
+	}
+	l.quit, l.done = make(chan struct{}), make(chan struct{})
+	l.stopped = false
+	l.mu.Unlock()
 
-	l.quit = make(chan struct{})
-	l.wait = make(chan struct{})
-	l.state = running
-
-	log.Infof("%s loop started", l.name)
-
+	metaLog.WithField("loop", l.name).Info("loop started")
 	if l.conf.Sync {
 		l.loop(&hooks)
 	} else {
@@ -172,98 +98,82 @@ func (l *TimeWheelLoop) Run(hooks LoopRunHook) {
 	}
 }
 
-// Alive returns true if loop is running.
+// Alive reports whether the loop is running.
 func (l *TimeWheelLoop) Alive() bool {
-	return l.state == running
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.done != nil && !l.stopped
 }
 
+// Stopped reports whether shutdown has been requested or the loop has exited.
 func (l *TimeWheelLoop) Stopped() bool {
-	return l.state == stopped
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stopped
 }
 
-func (l *TimeWheelLoop) Quit() {
-	l.stop()
-	l.state = stopped
-}
+// Quit requests shutdown without waiting for callbacks to finish.
+func (l *TimeWheelLoop) Quit() { l.stop() }
 
-// Stop stops the internal timer, close channels and clear all states.
+// Stop waits for the current run, including a previous call to Quit.
 func (l *TimeWheelLoop) Stop() {
-	l.stop()
-
-	l.state = stopping
-	<-l.wait
-	l.state = stopped
+	if done := l.stop(); done != nil {
+		<-done
+	}
 }
 
-func (l *TimeWheelLoop) stop() {
-	if l.state < running {
-		return
+func (l *TimeWheelLoop) stop() <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.done != nil && !l.stopped {
+		close(l.quit)
 	}
-
-	if l.Stopped() {
-		return
-	}
-
-	close(l.quit)
-	l.tick.Stop()
+	l.stopped = true
+	return l.done
 }
 
 func (l *TimeWheelLoop) runHook(pos string, hook func() error) bool {
 	if err := hook(); err != nil && l.conf.BailOnError {
-		log.Errorf("%s loop hook %s call failed: %v", l.name, pos, err)
+		metaLog.WithFields(logrus.Fields{"loop": l.name, "hook": pos}).WithError(err).Error("loop hook failed")
 		return false
 	}
-
-	// log.Tracef("%s loop hook %s called", l.name, pos)
 
 	return true
 }
 
 func (l *TimeWheelLoop) loop(hooks *LoopRunHook) {
-	var workCount uint32 = 0
-	var idleCount uint32 = 0
-
-	if hooks.BeforeRun != nil {
-		if !l.runHook("BeforeQuit", hooks.BeforeRun) {
-			return
-		}
+	defer func() {
+		l.mu.Lock()
+		close(l.done)
+		l.done, l.stopped = nil, true
+		l.mu.Unlock()
+	}()
+	interval := time.Duration(l.conf.Tick) * time.Millisecond
+	if interval == 0 {
+		interval = time.Second
 	}
-
-	defer close(l.wait)
-
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var ticks uint32
+	if hooks.BeforeRun != nil && !l.runHook("BeforeRun", hooks.BeforeRun) {
+		return
+	}
 	for {
 		select {
 		case <-l.quit:
-			if hooks.BeforeQuit != nil {
-				if !l.runHook("BeforeQuit", hooks.BeforeQuit) {
-					return
-				}
+			if hooks.BeforeQuit != nil && !l.runHook("BeforeQuit", hooks.BeforeQuit) {
+				return
 			}
-
-			log.Infof("%s loop quit", l.name)
+			metaLog.WithField("loop", l.name).Info("loop stopped")
 			return
-		case <-l.tick.C:
-			workCount++
-			idleCount++
-
-			if l.conf.Work == 0 || workCount%l.conf.Work == 0 {
-				if !l.runHook("Working", hooks.Working) {
-					return
-				}
+		case <-ticker.C:
+			ticks++
+			if (l.conf.Work == 0 || ticks%l.conf.Work == 0) && !l.runHook("Working", hooks.Working) {
+				return
 			}
-
-			if hooks.Stalling != nil && (l.conf.Idle == 0 || idleCount%l.conf.Idle == 0) {
-				if !l.runHook("Stalling", hooks.Stalling) {
-					return
-				}
+			if hooks.Stalling != nil && (l.conf.Idle == 0 || ticks%l.conf.Idle == 0) && !l.runHook("Stalling", hooks.Stalling) {
+				return
 			}
-
-			// if l.conf.Quit != 0 && workCount%l.conf.Quit == 0 {
-			//	l.stopTrigger()
-			//	log.Tracef("%s loop Quit threshold exceeds", l.name)
-			// }
-
-			// log.Tracef("%s loop cycle check done", l.name)
 		}
 	}
 }

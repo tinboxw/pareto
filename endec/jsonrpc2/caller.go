@@ -1,16 +1,13 @@
 package jsonrpc2
 
 import (
-	"encoding/json"
 	"errors"
-	log "github.com/sirupsen/logrus"
 	"math"
 	"math/rand"
 	"time"
 )
 
-// Invoker defines underlying calling process manager
-// of JSON-RPC implementation.
+// Invoker transports an encoded request and waits for a response.
 type Invoker interface {
 	Call(channel string, data []byte, to time.Duration) ([]byte, error)
 }
@@ -24,14 +21,11 @@ func (i *Client) getId() int {
 	return rand.Intn(math.MaxUint32)
 }
 
-// Invoke invokes a method of the given name with a timeout specified, and parameters provided.
-//
-//		e.g.: Invoke("test.string", 1*time.Second, "hello", "json-rpc")
-//	       Invoke("test.struct", 2*time.Second, someStruct)
+// Invoke calls method on channel and checks the response ID on success.
 func (i *Client) Invoke(channel, method string, timeout time.Duration, params ...any) (*RPCResponse, error) {
 	req := NewRequest(i.getId(), method, params...)
 
-	reqBuf, err := json.Marshal(req)
+	reqBuf, err := req.Marshal()
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +40,7 @@ func (i *Client) Invoke(channel, method string, timeout time.Duration, params ..
 		return nil, err
 	}
 
-	if rsp.Error != nil && rsp.Error.Error() != "" {
+	if rsp.Error != nil {
 		return nil, rsp.Error
 	}
 
@@ -62,7 +56,7 @@ func (i *Client) Invoke(channel, method string, timeout time.Duration, params ..
 // using the given invoker.
 func NewClient(invoker Invoker) *Client {
 	if invoker == nil {
-		log.Fatalln("invoker must not be nil")
+		jsonrpcLog.Fatal("RPC invoker missing")
 	}
 
 	return &Client{

@@ -2,8 +2,11 @@ package node
 
 import (
 	"context"
+	"io"
+	"time"
+
 	"github.com/golang/protobuf/ptypes/empty"
-	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus"
 	"github.com/vmihailenco/msgpack/v5"
 	"github.com/zourva/pareto/box"
 	"github.com/zourva/pareto/endec"
@@ -12,18 +15,16 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"io"
-	"time"
 )
 
-// AgentProto defines protocol stack entity of agent side.
+// AgentProto manages client calls and the S1 message stream.
 type AgentProto struct {
 	upper  *Agent
 	lower  S1ServiceClient
 	stream S1Service_StreamTransferClient
 }
 
-// NewAgentProto creates a protocol stack impl of agent side.
+// NewAgentProto binds the node to a generated S1 client.
 func NewAgentProto(upper *Agent, lower S1ServiceClient) *AgentProto {
 	return &AgentProto{
 		upper: upper,
@@ -42,7 +43,6 @@ func (a *AgentProto) doSignUp() bool {
 	timestamp := box.TimeNowUs()
 	key := getAgentAuthKey(AES, id, getCipherKey(AES), timestamp)
 	if key == nil {
-		log.Errorf("make SignUp authentication token failed")
 		return false
 	}
 
@@ -55,34 +55,29 @@ func (a *AgentProto) doSignUp() bool {
 	})
 
 	if err != nil {
-		log.Errorln("agent SignUp failed:", err)
+		nodeLog.WithError(err).Error("agent sign-up failed")
 		return false
 	}
 
-	log.Debugln("receive SignUp reply:", *rsp)
+	nodeLog.Debug("sign-up reply received")
 
-	// todo check server identity
-
-	// update provision info
+	// Provisioning currently trusts the reply from the configured server.
 	if !a.upper.configMgr.UpdateProvision(rsp.Id, rsp.Expire) {
-		log.Errorln("update agent provision info failed")
+		nodeLog.Error("agent provisioning update failed")
 		return false
 	}
-
-	// no update manually, reload from config manager
-	//a.upper.clientID = rsp.Id
 
 	return true
 }
 
 func (a *AgentProto) doSignIn() bool {
-	rsp, err := a.lower.SignIn(a.getContextPiggybacked(), &SignInReq{})
+	_, err := a.lower.SignIn(a.getContextPiggybacked(), &SignInReq{})
 	if err != nil {
-		log.Errorln("agent SignIn failed:", err)
+		nodeLog.WithError(err).Error("agent sign-in failed")
 		return false
 	}
 
-	log.Debugln("receive SignIn reply:", *rsp)
+	nodeLog.Debug("sign-in reply received")
 
 	return true
 }
@@ -96,13 +91,13 @@ func (a *AgentProto) doVersionOta() bool {
 }
 
 func (a *AgentProto) doSignOut() bool {
-	rsp, err := a.lower.SignOut(a.getContextPiggybacked(), &SignOutReq{})
+	_, err := a.lower.SignOut(a.getContextPiggybacked(), &SignOutReq{})
 	if err != nil {
-		log.Errorln("agent SignOut failed:", err)
+		nodeLog.WithError(err).Error("agent sign-out failed")
 		return false
 	}
 
-	log.Debugln("receive SignOut reply:", *rsp)
+	nodeLog.Debug("sign-out reply received")
 
 	return true
 }
@@ -111,7 +106,7 @@ func (a *AgentProto) doSignOut() bool {
 func (a *AgentProto) enableWatcher() bool {
 	stream, err := a.lower.StreamTransfer(a.getContextPiggybacked())
 	if err != nil {
-		log.Errorln("create stream transfer channel failed:", err)
+		nodeLog.WithError(err).Error("agent stream creation failed")
 		return false
 	}
 
@@ -123,7 +118,7 @@ func (a *AgentProto) enableWatcher() bool {
 	}
 
 	if err := a.stream.Send(req); err != nil {
-		log.Errorln("stream initiate failed:", err)
+		nodeLog.WithError(err).Error("agent stream initiation failed")
 		return false
 	}
 
@@ -139,7 +134,7 @@ func (a *AgentProto) enableWatcher() bool {
 		}
 	}()
 
-	log.Infoln("agent watcher registered")
+	nodeLog.Info("agent watcher registered")
 
 	return true
 }
@@ -147,37 +142,27 @@ func (a *AgentProto) enableWatcher() bool {
 func (a *AgentProto) recvStream() *StreamMessage {
 	msg, err := a.stream.Recv()
 	if err == io.EOF {
-		log.Infoln("agent stream channel quit")
+		nodeLog.Info("agent stream closed")
 		return nil
 	}
 
-	if s, ok := status.FromError(err); ok {
-		if s.Code() == codes.Canceled {
-			log.Infoln("recv from stream canceled")
-			return nil
-		}
+	if status.Code(err) == codes.Canceled {
+		nodeLog.Info("agent stream canceled")
+		return nil
 	}
 
 	if err != nil {
-		log.Warnln("recv from stream channel failed:", err)
-		log.Infoln("try recreating stream channel by restarting")
+		nodeLog.WithError(err).Warn("agent stream receive failed")
+		nodeLog.Info("restarting to restore stream")
 		a.upper.MoveToState(restarting)
 		return nil
 	}
 
-	log.Debugln("recv msg from stream channel:", *msg)
-
-	return msg
-}
-
-func (a *AgentProto) sendStream(msg *StreamMessage) error {
-	if err := a.stream.Send(msg); err != nil {
-		_ = a.stream.CloseSend()
-		log.Errorln("send to stream channel failed:", err)
-		return err
+	if logrus.IsLevelEnabled(logrus.DebugLevel) {
+		nodeLog.WithFields(logrus.Fields{"procedure": msg.Proc, "code": msg.Code}).Debug("agent stream message received")
 	}
 
-	return nil
+	return msg
 }
 
 type streamProcHandler func(S1Service_StreamTransferServer, *StreamMessage) (*StreamMessage, error)
@@ -189,7 +174,7 @@ type ServerProto struct {
 	handlers map[Procedure]streamProcHandler
 }
 
-// NewServerProto creates server protocol impl.
+// NewServerProto registers the supported S1 stream procedures.
 func NewServerProto(upper *Server) *ServerProto {
 	s := &ServerProto{
 		upper:    upper,
@@ -203,45 +188,38 @@ func NewServerProto(upper *Server) *ServerProto {
 
 func (s *ServerProto) getClientID(ctx context.Context) string {
 	md, ok := metadata.FromIncomingContext(ctx)
-	if ok {
-		return md.Get(string(clientKeyID))[0]
+	if ids := md.Get(string(clientKeyID)); ok && len(ids) > 0 {
+		return ids[0]
 	}
 
 	return emptyString
 }
 
-// validate check against metadata from proto buffer context
-// if the required client id exists and is valid.
+// validate checks the client ID supplied in gRPC metadata.
 func (s *ServerProto) validate(ctx context.Context) (string, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		log.Errorf("metadata is not provided")
 		return emptyString, status.Errorf(codes.Code(ErrorCode_IntegrityError), "metadata is not provided")
 	}
 
-	id := md.Get(string(clientKeyID))[0]
-	if len(id) == 0 {
-		log.Errorf("metadata is invalid")
+	ids := md.Get(string(clientKeyID))
+	if len(ids) == 0 || ids[0] == "" {
 		return emptyString, status.Errorf(codes.Code(ErrorCode_IntegrityError), "metadata is invalid")
 	}
 
-	return id, nil
+	return ids[0], nil
 }
 
-// SignUp assigns new id to the client if not exists yet.
+// SignUp assigns an identity or reuses the identity bound to this connection.
 func (s *ServerProto) SignUp(ctx context.Context, req *SignUpReq) (*SignUpRsp, error) {
-	log.Traceln("SignUp request received:", *req)
+	nodeLog.Trace("sign-up request received")
 
-	// todo check client identity
-	//
+	// Client identity verification is not implemented here.
 
-	//two cases exists:
-	//one for duplicate sign up in current link
-	//another for link re-establish during window
-	key := s.upper.ssnMgr.getSessionKey(ctx)
-	session := s.upper.ssnMgr.getSessionByKey(key)
-	if session == nil {
-		log.Errorln("illegal state: session not found for", key)
+	key := connectionKey(ctx)
+	existing, ok := s.upper.ssnMgr.identity(key)
+	if !ok {
+		nodeLog.WithField("method", "SignUp").Error("session not found")
 		return nil, status.Error(codes.Code(ErrorCode_IllegalState), "illegal state: connection lost")
 	}
 
@@ -250,18 +228,19 @@ func (s *ServerProto) SignUp(ctx context.Context, req *SignUpReq) (*SignUpRsp, e
 	expire := uint64(time.Now().Unix() + 7*24*3600)
 
 	// duplicate SignUp
-	if len(session.clientID) > 0 {
-		id = session.clientID
+	if existing != "" {
+		id = existing
 		node := s.upper.confMgr.GetNode(id)
 		if node != nil {
 			expire = node.ExpireTime
 		}
 
-		log.Infof("client %s duplicate SignUp", session.clientID)
+		nodeLog.WithField("client_id", existing).Info("duplicate sign-up")
 	}
 
 	// session creation phase II
-	s.upper.ssnMgr.bind(id, session)
+	s.upper.ssnMgr.bind(key, id)
+	nodeLog.WithFields(logrus.Fields{"remote": key.RemoteAddr, "client_id": id}).Info("session bound")
 
 	serverKey := getServerAuthKey(AES, id, req.Hid, getCipherKey(AES), req.Timestamp, expire)
 
@@ -281,38 +260,35 @@ func (s *ServerProto) SignUp(ctx context.Context, req *SignUpReq) (*SignUpRsp, e
 	}, nil
 }
 
-// SignIn handles node signing in.
+// SignIn associates a provisioned client with the connection.
 func (s *ServerProto) SignIn(ctx context.Context, req *SignInReq) (*SignInRsp, error) {
-	log.Traceln("SignIn request received:", *req)
+	nodeLog.Trace("sign-in request received")
 
-	//two cases exists:
-	//one for duplicate sign in in current link
-	//another for link re-establish during window
-	key := s.upper.ssnMgr.getSessionKey(ctx)
-	session := s.upper.ssnMgr.getSessionByKey(key)
-	if session == nil {
-		log.Errorln("illegal state: session not found for", key)
+	key := connectionKey(ctx)
+	existing, ok := s.upper.ssnMgr.identity(key)
+	if !ok {
+		nodeLog.WithField("method", "SignIn").Error("session not found")
 		return nil, status.Error(codes.Code(ErrorCode_IllegalState), "illegal state: connection lost")
 	}
 
-	// duplicate SignIn or there's proceeding SignUp
-	if len(session.clientID) > 0 {
-		log.Infof("client %s duplicate SignIn, ignore", session.clientID)
+	// A previous SignUp or SignIn already bound the client to this connection.
+	if existing != "" {
+		nodeLog.WithField("client_id", existing).Info("duplicate sign-in ignored")
 		return &SignInRsp{}, nil
 	}
 
 	// load, update and write back node info
 	id, err := s.validate(ctx)
 	if err != nil {
-		log.Errorf("metadata is not provided")
+		nodeLog.WithError(err).Error("sign-in metadata validation failed")
 		return nil, err
 	}
 
-	session.clientID = id
+	s.upper.ssnMgr.bind(key, id)
 
-	node := s.upper.confMgr.GetNode(session.clientID)
+	node := s.upper.confMgr.GetNode(id)
 	if node == nil {
-		log.Errorf("node info is not found")
+		nodeLog.WithField("client_id", id).Error("sign-in rejected, node unavailable")
 		return nil, status.Errorf(codes.Code(ErrorCode_NotFound), "node is not found")
 	}
 
@@ -334,13 +310,12 @@ func (s *ServerProto) SignIn(ctx context.Context, req *SignInReq) (*SignInRsp, e
 	return &SignInRsp{}, nil
 }
 
-// SignOut if session exists, otherwise do nothing and assume success
+// SignOut marks a known node offline and acknowledges unknown sessions.
 func (s *ServerProto) SignOut(ctx context.Context, req *SignOutReq) (*SignOutRsp, error) {
-	log.Traceln("SignOut request received", *req)
+	nodeLog.Trace("sign-out request received")
 
-	session := s.getSession(ctx)
-	if session != nil {
-		node := s.upper.confMgr.GetNode(session.clientID)
+	if id, ok := s.upper.ssnMgr.identity(connectionKey(ctx)); ok {
+		node := s.upper.confMgr.GetNode(id)
 		if node != nil {
 			node.Status = 0
 			node.UpdateTime = node.SignInTime
@@ -355,85 +330,77 @@ func (s *ServerProto) SignOut(ctx context.Context, req *SignOutReq) (*SignOutRsp
 	return &SignOutRsp{}, nil
 }
 
-// Report provides a report status request rpc method
+// Report returns an unimplemented status.
 func (s *ServerProto) Report(ctx context.Context, req *ReportStatusReq) (*empty.Empty, error) {
-	panic("implement me")
-	return nil, nil
+	return nil, status.Error(codes.Unimplemented, "method not implemented")
 }
 
-// Config provides a configuration request rpc method
+// Config returns an unimplemented status.
 func (s *ServerProto) Config(ctx context.Context, req *GetConfigReq) (*GetConfigRsp, error) {
-	panic("implement me")
-	return nil, nil
+	return nil, status.Error(codes.Unimplemented, "method not implemented")
 }
 
-// StreamTransfer runs in a poll pattern to recv from stream
-//
-//	and handles agent-initiated bidirectional service.
+// StreamTransfer dispatches incoming procedures and sends any replies on the same stream.
 func (s *ServerProto) StreamTransfer(server S1Service_StreamTransferServer) error {
 	for {
 		msg, err := server.Recv()
 		if err == io.EOF {
-			log.Infoln("stream server finished successfully")
+			nodeLog.Info("server stream closed")
 			return nil
 		}
 
-		if s, ok := status.FromError(err); ok {
-			if s.Code() == codes.Canceled {
-				log.Infoln("stream server canceled")
-				return nil
-			}
+		if status.Code(err) == codes.Canceled {
+			nodeLog.Info("server stream canceled")
+			return nil
 		}
 
 		if err != nil {
-			log.Errorln("stream server recv error:", err)
+			nodeLog.WithError(err).Error("server stream receive failed")
 			return err
 		}
 
-		log.Traceln("recv stream msg:", msg)
+		if logrus.IsLevelEnabled(logrus.TraceLevel) {
+			nodeLog.WithFields(logrus.Fields{"procedure": msg.Proc, "code": msg.Code}).Trace("server stream message received")
+		}
 
 		cb, exist := s.handlers[msg.Proc]
 		if !exist {
-			log.Errorln("unknown stream procedure", msg.Proc)
+			nodeLog.WithField("procedure", msg.Proc).Error("unknown stream procedure")
 			return status.Errorf(codes.Code(ErrorCode_NotFound), "unknown stream procedure")
 		}
 
 		reply, err := cb(server, msg)
 		if err != nil {
-			log.Errorln("failed to proc stream procedure", msg.Proc)
 			return status.Errorf(codes.Code(ErrorCode_InternalError), err.Error())
 		}
 
 		// send reply if any
 		if reply != nil {
 			if err = server.Send(reply); err != nil {
-				log.Errorln("send stream reply failed:", msg, err)
+				nodeLog.WithField("procedure", msg.Proc).WithError(err).Error("stream reply failed")
 				return err
 			}
 
-			log.Traceln("send stream reply done:", reply)
+			if logrus.IsLevelEnabled(logrus.TraceLevel) {
+				nodeLog.WithFields(logrus.Fields{"procedure": reply.Proc, "code": reply.Code}).Trace("stream reply sent")
+			}
 		}
 	}
 }
 
-func (s *ServerProto) getSession(ctx context.Context) *session {
-	key := s.upper.ssnMgr.getSessionKey(ctx)
-	session := s.upper.ssnMgr.getSessionByKey(key)
-	return session
-}
-
 func (s *ServerProto) onReady(server S1Service_StreamTransferServer, msg *StreamMessage) (*StreamMessage, error) {
 	if msg.Proc == Procedure_Initiate {
-		log.Infoln("server installed watcher for client", s.getClientID(server.Context()))
+		nodeLog.WithField("client_id", s.getClientID(server.Context())).Info("installing stream watcher")
 
-		if err := s.upper.ssnMgr.updateStream(&server); err != nil {
-			log.Errorln("updateStream failed:", err)
+		if err := s.upper.ssnMgr.updateStream(server); err != nil {
+			nodeLog.WithField("procedure", msg.Proc).WithError(err).Error("session stream update failed")
 			return nil, status.Errorf(codes.Code(ErrorCode_InternalError), "update stream failed")
 		}
 
 		return nil, nil
 	}
 
+	nodeLog.WithField("procedure", msg.Proc).Error("unsupported stream procedure")
 	return nil, status.Errorf(codes.Code(ErrorCode_UnSupported),
 		"unsupported procedure %s", msg.Proc.String())
 }

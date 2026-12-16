@@ -1,3 +1,4 @@
+// Package uuid generates random UUIDs.
 package uuid
 
 import "github.com/pborman/uuid"

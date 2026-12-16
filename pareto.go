@@ -1,127 +1,130 @@
+// Package pareto initializes shared configuration and logging for services.
 package pareto
 
 import (
 	"flag"
-	log "github.com/sirupsen/logrus"
+	"os"
+	"strings"
+
+	"github.com/sirupsen/logrus"
 	"github.com/zourva/pareto/box/env"
 	"github.com/zourva/pareto/config"
 	"github.com/zourva/pareto/logger"
-	"os"
-	"strings"
 )
 
-// Pareto defines the context.
-type Pareto struct {
-	layout *env.WorkingDir
-	logger *logger.Logger
-	//config *config.Store
-	// diagnoser  *diagnoser.Diagnoser
-	// monitor    *monitor.SysMonitor
-	// updater    *updater.OtaManager
-	//profiler *prof.Profiler
+var paretoLog = logrus.WithField("component", "pareto")
 
+// Pareto holds the initialization options and configured logger.
+type Pareto struct {
+	layout        *env.WorkingDir
+	logger        *logger.Logger
 	disableFlags  bool
 	disableLogger bool
 
-	confFile string //root config file
-	confData string //root config path
+	confFile string // root config file
+	confData string // root config path
 
 	confFileType config.FileType // root config file type
-	confDataType config.DataType //root config data type
+	confDataType config.DataType // root config data type
 
 	defaults      ConfigDefaultsProvider
 	normalize     ConfigNormalizer
 	loggerCreator LoggerProvider
 }
 
-var pareto *Pareto
+var pareto = New()
 
-func init() {
-	pareto = New()
-}
-
-// New create a pareto env.
+// New creates an environment with the default configuration callbacks.
 func New() *Pareto {
-	p := new(Pareto)
-	p.disableFlags = false
-	p.disableLogger = false
-	p.defaults = DefaultConfig
-	p.normalize = DefaultNormalize
-
-	return p
+	return &Pareto{defaults: DefaultConfig, normalize: DefaultNormalize}
 }
 
-// Config returns the default global instance of config object.
+// Config returns the process-wide configuration store.
 func Config() *config.Store { return pareto.Config() }
 
+// Config returns the process-wide configuration store.
 func (p *Pareto) Config() *config.Store { return config.GetStore() }
 
-// Logger returns the default global instance of logger object.
+// Logger returns the logger selected during setup.
 func Logger() *logger.Logger { return pareto.Logger() }
 
+// Logger returns the logger selected during setup.
 func (p *Pareto) Logger() *logger.Logger { return p.logger }
 
+// Configure startup diagnostics before reading the destination from the file.
+func (p *Pareto) prepareLogger() {
+	if !p.disableLogger && p.logger == nil {
+		p.logger = logger.NewLogger(nil)
+	}
+}
+
+// Setup parses enabled flags, changes the working directory, then loads configuration and logging.
 func (p *Pareto) Setup() {
+	p.prepareLogger()
 	if !p.disableFlags {
 		flag.Parse()
 	}
 
-	// change working dir
 	if err := os.Chdir(env.GetExecFilePath() + "/../"); err != nil {
-		log.Fatalln("change working dir failed:", err)
+		paretoLog.WithError(err).Fatal("working directory change failed")
 	}
 
-	// create app config which will be merged
-	cfg := config.New()
+	p.loadConfig()
+	if !p.disableLogger {
+		p.logger = p.newLogger()
+	}
+}
 
-	// set defaults
+func (p *Pareto) loadConfig() {
+	cfg := config.New()
 	p.defaults(cfg)
 
-	// load config
 	if len(p.confFile) != 0 {
 		if err := cfg.Load(p.confFile, p.confFileType, p.confDataType, p.confData); err != nil {
-			log.Fatalf("config store load failed: %v", err)
+			paretoLog.WithField("stage", "load_config").Fatal("startup aborted")
 		}
 	}
 
-	// normalize
 	if p.normalize != nil {
 		if err := p.normalize(cfg); err != nil {
-			log.Fatalf("config store normalize failed: %v", err)
+			paretoLog.WithError(err).Fatal("configuration normalization failed")
 		}
 	}
 
-	// merge with the global
 	err := config.MergeStore(cfg)
 	if err != nil {
-		log.Fatalf("config store merge failed: %v", err)
+		paretoLog.WithError(err).Fatal("configuration merge failed")
 	}
+}
 
-	// create logger using global config
-	if !p.disableLogger {
-		if p.loggerCreator != nil {
-			l := p.loggerCreator()
-			if l == nil {
-				log.Fatalln("create logger using provider failed")
-			}
-			p.logger = l
-		} else {
-			options := logger.Options{}
-			if e := config.UnmarshalKey("logger", &options); e != nil {
-				log.Fatalln("create logger failed:", e)
-			}
-			p.logger = logger.NewLogger(&options)
+func (p *Pareto) newLogger() *logger.Logger {
+	if p.loggerCreator != nil {
+		l := p.loggerCreator()
+		if l == nil {
+			paretoLog.Fatal("logger provider returned nil")
 		}
+		return l
 	}
+	var options logger.Options
+	if err := config.UnmarshalKey("logger", &options); err != nil {
+		paretoLog.WithError(err).Fatal("logger configuration failed")
+	}
+	return logger.NewLogger(&options)
 }
 
 // Option defines pareto initialization options.
 type Option func(*Pareto)
 
+// ConfigNormalizer validates and adjusts the loaded configuration before merging.
 type ConfigNormalizer = func(v *config.Store) error
+
+// ConfigDefaultsProvider sets initial values before file overrides.
 type ConfigDefaultsProvider = func(v *config.Store)
+
+// LoggerProvider creates the application logger.
 type LoggerProvider = func() *logger.Logger
 
+// DefaultNormalize bounds log retention and rotation settings.
 func DefaultNormalize(v *config.Store) error {
 	config.ClampDefault(v, "logger.maxSize", v.Int, 20, 100, 50)
 	config.ClampDefault(v, "logger.maxAge", v.Int, 1, 30, 7)
@@ -130,10 +133,11 @@ func DefaultNormalize(v *config.Store) error {
 	return nil
 }
 
+// DefaultConfig sets the default service and logging options.
 func DefaultConfig(v *config.Store) {
 	v.SetDefault("service.name", "pareto")
 	v.SetDefault("service.registry", "nats://127.0.0.1:4222")
-	v.SetDefault("logger.verbosity", "vv")
+	v.SetDefault("logger.verbosity", "")
 	v.SetDefault("logger.logFileName", "stdout")
 	v.SetDefault("logger.maxBackups", 3)
 	v.SetDefault("logger.maxSize", 50)
@@ -147,45 +151,38 @@ func DisableFlags() Option {
 	}
 }
 
+// DisableLogger skips logger creation during setup.
 func DisableLogger() Option {
 	return func(p *Pareto) {
 		p.disableLogger = true
 	}
 }
 
-// WithLogger allows to provide a logger config
-// as an option.
+// WithLogger sets the logger before setup.
 func WithLogger(l *logger.Logger) Option {
 	return func(p *Pareto) {
 		p.logger = l
 	}
 }
 
-// WithLoggerProvider allows to provide a logger create function.
+// WithLoggerProvider selects a logger factory for setup.
 func WithLoggerProvider(provider func() *logger.Logger) Option {
 	return func(p *Pareto) {
 		p.loggerCreator = provider
 	}
 }
 
-// WithWorkingDirLayout allows to hint working dir layout.
+// WithWorkingDirLayout records the application directory layout.
 func WithWorkingDirLayout(wd *env.WorkingDir) Option {
 	return func(p *Pareto) {
 		p.layout = wd
 	}
 }
 
-// WithWorkingDir acts the same as WithWorkingDirLayout except that
-// it also set system level working dir, using os.Chdir, to the parent
-// directory of this executable.
-func WithWorkingDir(wd *env.WorkingDir) Option {
-	return func(p *Pareto) {
-		p.layout = wd
-	}
-}
+// WithWorkingDir records the application directory layout.
+func WithWorkingDir(wd *env.WorkingDir) Option { return WithWorkingDirLayout(wd) }
 
-// WithConfigStore specifies a config file to load, which will
-// overwrite the default pareto config store.
+// WithConfigStore selects the file and subtree to merge over defaults.
 func WithConfigStore(file string, ft config.FileType, dt config.DataType, rootKeys ...string) Option {
 	return func(p *Pareto) {
 		p.confFile = file
@@ -195,6 +192,7 @@ func WithConfigStore(file string, ft config.FileType, dt config.DataType, rootKe
 	}
 }
 
+// WithConfigDefaultsProvider selects the callback that initializes an empty store.
 func WithConfigDefaultsProvider(fn ConfigDefaultsProvider) Option {
 	return func(p *Pareto) {
 		p.defaults = fn
@@ -211,19 +209,19 @@ func WithConfigNormalizer(fn ConfigNormalizer) Option {
 
 // WithJsonConfParser loads the json config file and invokes the normalize function.
 //
-// Deprecated: WithJsonConfParser accepts json format config file only, and is outdated.
-// Use WithConfigDefaultsProvider, WithConfigNormalizer and WithConfigStore instead.
+// Deprecated: Use WithConfigDefaultsProvider, WithConfigNormalizer and WithConfigStore.
 func WithJsonConfParser(file string, obj any, normalize func(obj any) error) Option {
 	return func(p *Pareto) {
+		p.prepareLogger()
 		err := config.LoadJsonConfig(file, obj)
 		if err != nil {
-			log.Fatalf("load config file %s failed: %v", file, err)
+			paretoLog.WithField("stage", "load_config").Fatal("startup aborted")
 		}
 
 		if normalize != nil {
 			err = normalize(obj)
 			if err != nil {
-				log.Fatalln("call normalize function failed:", err)
+				paretoLog.WithError(err).Fatal("configuration normalization failed")
 			}
 		}
 	}
@@ -238,10 +236,10 @@ func SetupWithOpts(options ...Option) {
 
 	pareto.Setup()
 
-	log.Infoln("setup pareto environment done")
+	paretoLog.Info("environment initialized")
 }
 
-// Teardown tears down the working space.
+// Teardown logs completion of application teardown.
 func Teardown() {
-	log.Infoln("teardown pareto environment done")
+	paretoLog.Info("environment stopped")
 }

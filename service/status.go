@@ -1,53 +1,74 @@
 package service
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
+// StatusConf controls heartbeat frequency and the missed-report threshold.
 type StatusConf struct {
-	//Interval, in seconds, to refresh and publish service status,
-	//optional with a minimum value of 1 second.
-	//If not provided, or set to 0, status publishing is disabled.
+	// Interval is measured in seconds. An explicit zero disables status export.
 	Interval uint32 `json:"interval"`
 
-	//Threshold number of intervals before out-of-sync
+	// Threshold counts missed intervals before the registry marks the service offline.
 	Threshold uint32 `json:"threshold"`
-
-	//Endpoint used to export service status periodically, optional.
-	//If not provided, the default format is used: {service name}/status.
-	//Changed: use centered topic to aggregate service status.
-	//endpoint string
 }
 
 // Status defines heartbeat info published by a service.
 type Status struct {
-	Name   string `json:"name"`   //name of the service
-	Domain int    `json:"domain"` //domain of the service
-	State  State  `json:"state"`  //liveness state of the service
-	Time   uint64 `json:"time"`   //report timestamp in milliseconds
-	Ready  bool   `json:"ready"`  //readiness state of the service
+	Name   string `json:"name"`
+	Domain int    `json:"domain"`
+	State  State  `json:"state"`
+	Time   uint64 `json:"time"` // report timestamp in milliseconds
+	Ready  bool   `json:"ready"`
 
-	Metrics any `json:"metrics,omitempty"` //detail metrics, optional
+	Metrics any `json:"metrics,omitempty"`
 
-	//Conf *StatusConf `json:"health,omitempty"`
-
-	//check interval, in seconds, if provided, overwrites the default(5s)
+	// CheckInterval overrides the registry interval in seconds when nonzero.
 	CheckInterval uint32 `json:"checkInterval,omitempty"`
 
-	//if provided, overwrites the default failure count(3 times)
-	//allowed before treating a service as offline
+	// AllowFailures overrides the number of missed heartbeats when nonzero.
 	AllowFailures uint32 `json:"allowFailures,omitempty"`
 }
 
-// StatusList defines all services status info.
+// UnmarshalJSON preserves integer metrics when a status crosses the registry.
+func (s *Status) UnmarshalJSON(data []byte) error {
+	type plain Status
+	return decodeNumbers(data, (*plain)(s))
+}
+
+func decodeNumbers(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+// StatusList holds independent status snapshots for a query.
 type StatusList struct {
 	Services []*Status `json:"services"`
 }
 
-func getDefaultStatusConf() *StatusConf {
-	return &StatusConf{
-		Interval:  StatusReportInterval,
-		Threshold: StatusLostThreshold,
-		//endpoint:  EndpointServiceStatus,
-	}
+// Clone nested JSON maps and slices so query results cannot mutate the registry.
+func (s Status) snapshot() *Status {
+	s.Metrics = cloneMetrics(s.Metrics)
+	return &s
 }
 
-//func getDefaultStatusEndpoint(name string) string {
-//	return fmt.Sprintf("%s/status", name)
-//}
+func cloneMetrics(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			out[k] = cloneMetrics(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneMetrics(item)
+		}
+		return out
+	default:
+		return value
+	}
+}

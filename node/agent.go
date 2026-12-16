@@ -1,57 +1,48 @@
+// Package node implements the S1 agent and server lifecycle over gRPC.
 package node
 
 import (
 	"context"
-	log "github.com/sirupsen/logrus"
+	"time"
+
+	"github.com/sirupsen/logrus"
 	"github.com/zourva/pareto/box"
 	"github.com/zourva/pareto/box/env"
 	"github.com/zourva/pareto/box/meta"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/stats"
-	"time"
 )
 
-// AgentSideCallback the callback of hooks.
+var nodeLog = logrus.WithField("component", "node")
+
+// AgentSideCallback runs at a lifecycle transition.
 type AgentSideCallback func()
 
-// AgentSideHooks defines callbacks agent exposed
+// AgentSideHooks collects application callbacks for lifecycle events and incoming messages.
 type AgentSideHooks struct {
-	//called after initialized
-	OnInitialized AgentSideCallback
-
-	//called after successfully authed
+	OnInitialized   AgentSideCallback
 	OnAuthenticated AgentSideCallback
-
-	//called when preparing or re-preparing finished
-	OnMaintained AgentSideCallback
-
-	//called when stream message received
-	OnServerNasMsg func(*StreamMessage)
-
-	//called after stopped
-	OnStopped AgentSideCallback
+	OnMaintained    AgentSideCallback
+	OnServerNasMsg  func(*StreamMessage)
+	OnStopped       AgentSideCallback
 }
 
-// AgentOption func-closure pattern
+// AgentOption configures a node agent before startup.
 type AgentOption func(agent *Agent)
 
-// agentOptions used by Agent
 type agentOptions struct {
-	endpoint  string //server endpoint
-	clientID  string //conn id assigned by RegistryServer
-	interval  uint32 //status report interval, in milliseconds
-	threshold uint32 //threshold to rebuild underlying connection
+	endpoint  string // server endpoint
+	clientID  string // Assigned by the registry.
+	interval  uint32 // status report interval, in milliseconds
+	threshold uint32 // Connection failure threshold.
 	callbacks AgentSideHooks
 }
 
 func defaultAgentOptions() agentOptions {
 	return agentOptions{
-		endpoint:  connectEndpoint,
-		clientID:  emptyString,
 		interval:  defInterval,
 		threshold: 3,
-		callbacks: AgentSideHooks{},
 	}
 }
 
@@ -69,9 +60,7 @@ func WithClientID(id string) AgentOption {
 	}
 }
 
-// WithThreshold provides a retry threshold,
-// which will result to rebuild underlying connection
-// if the number of internal failures exceeds it.
+// WithThreshold sets the connection failure threshold.
 func WithThreshold(t uint32) AgentOption {
 	return func(agent *Agent) {
 		agent.options.threshold = t
@@ -85,10 +74,9 @@ func WithCallbacks(cbs AgentSideHooks) AgentOption {
 	}
 }
 
-// Agent models node of the terminal side.
+// Agent maintains the client connection and provisioning state.
 type Agent struct {
 	*meta.StateMachine[string]
-	//*service.MetaService
 	options   agentOptions
 	configMgr AgentConfManager
 	protoMgr  *AgentProto
@@ -96,33 +84,28 @@ type Agent struct {
 	// grpc underlying connection
 	clientConn *grpc.ClientConn
 
-	clientID string //conn id assigned by RegistryServer
-
-	// statistics
-	msgCount int64
-	failures int64
+	clientID string // Assigned by the registry.
 }
 
 // NewAgent creates an agent with the given endpoint address of the server and options.
 func NewAgent(endpoint string, opts ...AgentOption) *Agent {
+	return newAgent(endpoint, env.GetExecFilePath()+"/../etc/conf.db", opts...)
+}
+
+func newAgent(endpoint, path string, opts ...AgentOption) *Agent {
 	if !box.ValidateEndpoint(endpoint) {
 		return nil
 	}
 
 	c := &Agent{
 		StateMachine: meta.NewStateMachine[string](agentStateMachine, time.Second),
-		//MetaService: service.NewMetaService(&service.Config{
-		//	Name: agentStateMachine,
-		//	Messager: ipc.NewMessager(&ipc.MessagerConf{
-		//		BusConf: &ipc.BusConf{Name: "agent-bus", Type: ipc.InterProcBus, Broker: endpoint},
-		//		RpcConf: &ipc.RPCConf{Name: "agent-rpc", Type: ipc.InterProcRpc, Broker: endpoint},
-		//	}),
-		//	Registerer: nil,
-		//}),
-		options:   defaultAgentOptions(),
-		configMgr: NewAgentConfManager(env.GetExecFilePath() + "/../etc/conf.db"),
-		protoMgr:  nil,
+		options:      defaultAgentOptions(),
+		configMgr:    NewAgentConfManager(path),
 	}
+	if c.configMgr == nil {
+		return nil
+	}
+	c.options.endpoint = endpoint
 
 	for _, opt := range opts {
 		opt(c)
@@ -134,52 +117,44 @@ func NewAgent(endpoint string, opts ...AgentOption) *Agent {
 		{Name: servicing, Action: c.onServicing},
 		{Name: restarting, Action: c.onRestarting},
 		{Name: stoppingState, Action: c.onStopping},
-		//{Name: stoppedState, Action: c.onStopped},
 	})
 
-	c.SetStartingState(authenticating)
-	c.SetStoppingState(stoppingState)
-
-	log.Infoln("new node agent with endpoint", endpoint)
+	nodeLog.WithField("endpoint", endpoint).Info("agent created")
 
 	return c
 }
 
-// TagRPC not used yet
+// TagRPC returns the original RPC context.
 func (a *Agent) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
 	return ctx
 }
 
-// HandleRPC not used yet
+// HandleRPC ignores per-call statistics.
 func (a *Agent) HandleRPC(ctx context.Context, rpcStats stats.RPCStats) {
-	//
 }
 
-// TagConn not used yet
+// TagConn returns the original connection context.
 func (a *Agent) TagConn(ctx context.Context, info *stats.ConnTagInfo) context.Context {
 	return ctx
 }
 
-// HandleConn the hook, which handles state
-// migration according to the underlying connection state change.
+// HandleConn restarts authentication when a serving agent reconnects.
 func (a *Agent) HandleConn(ctx context.Context, connStats stats.ConnStats) {
 	switch connStats.(type) {
 	case *stats.ConnBegin:
-		log.Infoln("agent connection begin...")
+		nodeLog.WithField("endpoint", a.options.endpoint).Info("agent connected")
 		if a.GetState() == servicing {
-			log.Infoln("agent connection begin caused by repairing")
+			nodeLog.Info("agent reconnect detected")
 			a.MoveToState(restarting)
 		}
 	case *stats.ConnEnd:
-		log.Infoln("agent connection end...")
+		nodeLog.WithField("endpoint", a.options.endpoint).Info("agent disconnected")
 	default:
-		log.Infoln("illegal conn callback type")
+		nodeLog.Warn("unknown agent connection event")
 	}
 }
 
-// Start starts the agent by connecting, creating a service client,
-// establishing the client side protocol stack and moving to starting state.
-// Returns err if failed.
+// Start connects the gRPC client and starts the agent state machine.
 func (a *Agent) Start() error {
 	client, err := grpc.Dial(
 		a.options.endpoint,
@@ -196,13 +171,13 @@ func (a *Agent) Start() error {
 	)
 
 	if err != nil {
-		log.Errorln("agent connection failed", err)
+		nodeLog.WithField("endpoint", a.options.endpoint).WithError(err).Error("agent connection failed")
 		return err
 	}
 
 	service := NewS1ServiceClient(client)
 	if service == nil {
-		log.Errorln("create agent service client failed", err)
+		nodeLog.Error("agent client creation failed")
 		return err
 	}
 
@@ -215,7 +190,7 @@ func (a *Agent) Start() error {
 
 	a.Startup()
 
-	log.Infoln("node agent started")
+	nodeLog.Info("agent started")
 
 	return nil
 }
@@ -225,14 +200,15 @@ func (a *Agent) Stop() {
 	a.Shutdown()
 
 	_ = a.clientConn.Close()
+	_ = a.configMgr.Close()
 
-	log.Infof("node agent stopped")
+	nodeLog.Info("agent stopped")
 }
 
 // onStopping signs out from server and quit agent.
 func (a *Agent) onStopping(args interface{}) {
 	a.protoMgr.doSignOut()
-	log.Infoln("agent stopping done")
+	nodeLog.Info("agent stop sequence completed")
 
 	if a.options.callbacks.OnStopped != nil {
 		a.options.callbacks.OnStopped()
@@ -240,33 +216,28 @@ func (a *Agent) onStopping(args interface{}) {
 }
 
 func (a *Agent) onRestarting(args interface{}) {
-	// pause and wait
-	// TODO: pause and wait
-
-	// restart
-	log.Infoln("agent restart preparation done, try re-authenticating")
+	nodeLog.Info("agent restarting authentication")
 
 	a.MoveToState(authenticating)
 }
 
 func (a *Agent) onServicing(args interface{}) {
-	log.Traceln("agent servicing...")
+	nodeLog.Trace("agent servicing")
 }
 
-// onMaintaining handles actions happened during maintaining phase,
-// i.e, parameter reconfiguration/version upgrade
+// onMaintaining attempts updates before starting the stream watcher.
 func (a *Agent) onMaintaining(args interface{}) {
 	if !a.protoMgr.doConfigOta() {
-		log.Infoln("agent configuration failed, skip")
+		nodeLog.Info("configuration update skipped")
 	}
 
 	if !a.protoMgr.doVersionOta() {
-		log.Infoln("agent configuration failed, skip")
+		nodeLog.Info("version update skipped")
 	}
 
 	a.protoMgr.enableWatcher()
 
-	log.Infoln("agent maintaining done")
+	nodeLog.Info("agent maintenance completed")
 
 	if a.options.callbacks.OnMaintained != nil {
 		a.options.callbacks.OnMaintained()
@@ -276,22 +247,18 @@ func (a *Agent) onMaintaining(args interface{}) {
 }
 
 func (a *Agent) onAuthenticating(args interface{}) {
-	if a.configMgr.NeedProvision() {
-		if !a.protoMgr.doSignUp() {
-			log.Errorln("agent SignUp failed")
-			return
-		}
+	if a.configMgr.NeedProvision() && !a.protoMgr.doSignUp() {
+		return
 	}
 
 	// always load from config
 	a.clientID = a.configMgr.GetConf().Identity
 
 	if !a.protoMgr.doSignIn() {
-		log.Errorln("agent SignIn failed")
 		return
 	}
 
-	log.Infoln("agent authentication done")
+	nodeLog.Info("agent authenticated")
 
 	if a.options.callbacks.OnAuthenticated != nil {
 		a.options.callbacks.OnAuthenticated()
@@ -301,7 +268,9 @@ func (a *Agent) onAuthenticating(args interface{}) {
 }
 
 func (a *Agent) onStreamMsg(msg *StreamMessage) {
-	log.Debugln("onStreamMsg callback:", *msg)
+	if logrus.IsLevelEnabled(logrus.DebugLevel) {
+		nodeLog.WithFields(logrus.Fields{"procedure": msg.Proc, "code": msg.Code}).Debug("dispatching stream message")
+	}
 	if a.options.callbacks.OnServerNasMsg != nil {
 		a.options.callbacks.OnServerNasMsg(msg)
 	}

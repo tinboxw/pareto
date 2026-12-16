@@ -2,32 +2,46 @@ package pareto
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/zourva/pareto/box"
 	"github.com/zourva/pareto/box/env"
 	"github.com/zourva/pareto/config"
 	"github.com/zourva/pareto/logger"
-	"os"
-	"testing"
 )
 
+// Restore the working directory and global options after each setup.
+func testEnvironment(t *testing.T) {
+	t.Helper()
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	previous := pareto
+	pareto = New()
+	t.Cleanup(func() { pareto = previous; require.NoError(t, os.Chdir(cwd)) })
+}
+
+func testConfig(t *testing.T) Option {
+	file := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"service":{"name":"test"}}`), 0600))
+	return WithConfigStore(file, config.Text, config.Json)
+}
+
 func TestWithConfigStore(t *testing.T) {
-	t.Log(os.Getwd())
-	options := []Option{
-		WithConfigStore("./config/agent.json", config.Text, config.Json),
-	}
-
-	SetupWithOpts(options...)
-
-	for k, _ := range Config().All() {
-		t.Logf("%s\n", k)
-	}
-
+	testEnvironment(t)
+	SetupWithOpts(testConfig(t))
+	assert.Equal(t, "test", Config().String("service.name"))
+	assert.Equal(t, log.InfoLevel, log.GetLevel())
+	assert.Same(t, os.Stdout, log.StandardLogger().Out)
 	Teardown()
 }
 
 func TestSetupWithOpts(t *testing.T) {
+	testEnvironment(t)
 	options := []Option{
 		WithLogger(
 			logger.NewLogger(&logger.Options{
@@ -53,13 +67,8 @@ func TestSetupWithOpts(t *testing.T) {
 }
 
 func TestSetupWithOptsNew(t *testing.T) {
+	testEnvironment(t)
 	options := []Option{
-		//WithLogger(
-		//	logger.NewLogger(&logger.Options{
-		//		Verbosity:   "vv",
-		//		LogFileName: env.GetExecFilePath() + "/../log/new.log",
-		//	}),
-		//),
 		WithWorkingDir(
 			env.NewWorkingDir(true,
 				[]*env.DirInfo{
@@ -73,7 +82,7 @@ func TestSetupWithOptsNew(t *testing.T) {
 		WithConfigNormalizer(func(v *config.Store) error {
 			return nil
 		}),
-		WithConfigStore("./config/agent.json", config.Text, config.Json),
+		testConfig(t),
 	}
 
 	SetupWithOpts(options...)
@@ -82,8 +91,9 @@ func TestSetupWithOptsNew(t *testing.T) {
 }
 
 func TestWithJsonConfParser(t *testing.T) {
+	testEnvironment(t)
 
-	file := "test.json"
+	file := filepath.Join(t.TempDir(), "test.json")
 	type testConf struct {
 		Field1 string  `json:"field1,omitempty"`
 		Field2 int     `json:"field2,omitempty"`
@@ -102,7 +112,7 @@ func TestWithJsonConfParser(t *testing.T) {
 	}
 	data, err := json.Marshal(&src)
 	assert.Nil(t, err)
-	err = os.WriteFile(file, data, 666)
+	err = os.WriteFile(file, data, 0600)
 	assert.Nil(t, err)
 
 	var tc testConf
@@ -118,12 +128,10 @@ func TestWithJsonConfParser(t *testing.T) {
 	assert.Equal(t, src.Field3, tc.Field3)
 	assert.Equal(t, src.Field4, tc.Field4)
 	assert.Equal(t, 888, tc.Field5)
-
-	err = os.Remove(file)
-	assert.Nil(t, err)
 }
 
 func TestWithLoggerProvider(t *testing.T) {
+	testEnvironment(t)
 	SetupWithOpts(WithLoggerProvider(func() *logger.Logger {
 		return logger.NewLogger(&logger.Options{
 			Verbosity:   "vv",
@@ -135,8 +143,9 @@ func TestWithLoggerProvider(t *testing.T) {
 }
 
 func TestWithLoggerProvider2(t *testing.T) {
+	testEnvironment(t)
 
-	file := "test.json"
+	file := filepath.Join(t.TempDir(), "test.json")
 	type testConf struct {
 		Field1     string  `json:"field1,omitempty"`
 		Field2     int     `json:"field2,omitempty"`
@@ -157,7 +166,7 @@ func TestWithLoggerProvider2(t *testing.T) {
 	}
 	data, err := json.Marshal(&src)
 	assert.Nil(t, err)
-	err = os.WriteFile(file, data, 666)
+	err = os.WriteFile(file, data, 0600)
 	assert.Nil(t, err)
 
 	var tc testConf
@@ -174,7 +183,4 @@ func TestWithLoggerProvider2(t *testing.T) {
 	ok, err := box.PathExists(env.GetExecFilePath() + "/../log/" + tc.LoggerFile)
 	assert.Nil(t, err)
 	assert.Equal(t, true, ok)
-
-	err = os.Remove(file)
-	assert.Nil(t, err)
 }

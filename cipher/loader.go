@@ -1,3 +1,4 @@
+// Package cipher loads PEM credentials and issues ECDSA certificates.
 package cipher
 
 import (
@@ -8,10 +9,13 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
-	log "github.com/sirupsen/logrus"
 	"os"
 	"strings"
+
+	"github.com/sirupsen/logrus"
 )
+
+var cipherLog = logrus.WithField("component", "cipher")
 
 var (
 	errBlockIsNotCertificate = errors.New("block is not a certificate, unable to load certificates")
@@ -21,15 +25,12 @@ var (
 	errUnknownPrivateKeyType = errors.New("unknown key time in PKCS#8 wrapping, unable to load key")
 )
 
-// LoadAllCertPool loads system default pool and appends the additional
-// ca certs provided in additionalCAFiles to the pool.
-// The additional ca cert files are expected to be PEM-encoded.
-// Returns the system pool plus the additional.
+// LoadAllCertPool adds PEM certificates from additionalCAFiles to the system pool.
 func LoadAllCertPool(additionalCAFiles []string) (*x509.CertPool, error) {
 	// load system default pool
 	pool, err := x509.SystemCertPool()
 	if err != nil {
-		log.Errorln("x509.SystemCertPool failed:", err)
+		cipherLog.WithError(err).Error("system certificate pool load failed")
 		return nil, err
 	}
 
@@ -40,15 +41,15 @@ func LoadAllCertPool(additionalCAFiles []string) (*x509.CertPool, error) {
 		}
 
 		pool.AppendCertsFromPEM(caBytes)
-		log.Debugf("load cert pool for %s", file)
+		if logrus.IsLevelEnabled(logrus.DebugLevel) {
+			cipherLog.WithField("path", file).Debug("loading certificate pool")
+		}
 	}
 
 	return pool, nil
 }
 
-// LoadCertPoolFromFile loads certs from the ca file and
-// returns as a new cert pool.
-// The system cert pool is not loaded and caBytes should be PEM-encoded.
+// LoadCertPoolFromFile builds a new certificate pool from a PEM file.
 func LoadCertPoolFromFile(file string) (*x509.CertPool, error) {
 	caBytes, err := os.ReadFile(file)
 	if err != nil {
@@ -57,9 +58,7 @@ func LoadCertPoolFromFile(file string) (*x509.CertPool, error) {
 	return LoadCertPoolFromPEM(caBytes)
 }
 
-// LoadCertPoolFromPEM loads certs from the ca certificate and
-// returns as a new cert pool.
-// The system cert pool is not loaded and caBytes should be PEM-encoded.
+// LoadCertPoolFromPEM builds a certificate pool from PEM blocks without adding system roots.
 func LoadCertPoolFromPEM(caBytes []byte) (*x509.CertPool, error) {
 	rootCertificate, err := UnmarshalCert(caBytes)
 	if err != nil {
@@ -70,7 +69,6 @@ func LoadCertPoolFromPEM(caBytes []byte) (*x509.CertPool, error) {
 	for _, certBytes := range rootCertificate.Certificate {
 		cert, err := x509.ParseCertificate(certBytes)
 		if err != nil {
-			certPool = nil
 			return nil, err
 		}
 		certPool.AddCert(cert)
@@ -120,7 +118,7 @@ func LoadCertificateFromFile(file string) (*tls.Certificate, error) {
 	return UnmarshalCert(certBytes)
 }
 
-// LoadKeyFromFile loads a single PMM-encoded private key from the file.
+// LoadKeyFromFile loads a single PEM-encoded private key from the file.
 func LoadKeyFromFile(file string) (crypto.PrivateKey, error) {
 	keyBytes, err := os.ReadFile(file)
 	if err != nil {
@@ -130,7 +128,7 @@ func LoadKeyFromFile(file string) (crypto.PrivateKey, error) {
 	return UnmarshalPemKey(keyBytes)
 }
 
-// UnmarshalCert unmarshal binary data to a tls.Certificate.
+// UnmarshalCert collects DER certificates from PEM blocks.
 func UnmarshalCert(certBytes []byte) (*tls.Certificate, error) {
 	var certificate tls.Certificate
 
@@ -155,7 +153,7 @@ func UnmarshalCert(certBytes []byte) (*tls.Certificate, error) {
 	return &certificate, nil
 }
 
-// UnmarshalPemKey unmarshal binary data to a crypto.PrivateKey
+// UnmarshalPemKey parses a PEM-encoded RSA or ECDSA private key.
 func UnmarshalPemKey(keyBytes []byte) (crypto.PrivateKey, error) {
 	block, _ := pem.Decode(keyBytes)
 	if block == nil || !strings.HasSuffix(block.Type, "PRIVATE KEY") {

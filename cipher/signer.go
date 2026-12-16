@@ -4,32 +4,34 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
-	log "github.com/sirupsen/logrus"
 	"io"
-	"math/big"
 	"os"
 )
 
+// EncodeType selects the certificate and key representation.
 type EncodeType = int
 
+// Certificate and key output encodings.
 const (
 	EncodeDER EncodeType = iota
 	EncodePEM
 )
 
-// Descriptor defines
+// Descriptor pairs a certificate template with its output name and encoded results.
 type Descriptor struct {
-	Name string            //file name
-	Info *x509.Certificate //basic input info
+	Name string            // file name
+	Info *x509.Certificate // basic input info
 
 	EncodeType  EncodeType
 	CertEncoded []byte
 	KeyEncoded  []byte
 }
 
+// SelfSigner issues certificates using an ECDSA certificate authority.
 type SelfSigner struct {
 	algorithm elliptic.Curve // used when generate private key
 	random    io.Reader      // used when generate private key
@@ -43,24 +45,26 @@ type SelfSigner struct {
 	caKeyPEM  []byte // PEM-encoded PKCS8 ca private key buf
 }
 
+// NewSelfSigner uses P-256 and the system random source.
 func NewSelfSigner() *SelfSigner {
-	g := &SelfSigner{
+	return &SelfSigner{
 		algorithm: elliptic.P256(),
 		random:    rand.Reader,
 		snGen:     &randSerialNum{},
 	}
-
-	return g
 }
 
+// UseAlgorithm sets the curve for new keys.
 func (g *SelfSigner) UseAlgorithm(alg elliptic.Curve) {
 	g.algorithm = alg
 }
 
+// UseRandProvider sets the random source for key generation.
 func (g *SelfSigner) UseRandProvider(rand io.Reader) {
 	g.random = rand
 }
 
+// UseSerialNumberGenerator selects the serial number source for issued certificates.
 func (g *SelfSigner) UseSerialNumberGenerator(gen SerialNumberGenerator) {
 	g.snGen = gen
 }
@@ -68,23 +72,16 @@ func (g *SelfSigner) UseSerialNumberGenerator(gen SerialNumberGenerator) {
 // LoadCAFromFiles loads certificate and private key data from
 // the given file path. Note that both are required to be PEM-encoded.
 func (g *SelfSigner) LoadCAFromFiles(certFile, keyFile string) error {
-	keyBytes, err := os.ReadFile(keyFile)
-	if err != nil {
-		return err
-	}
-
-	certBytes, err := os.ReadFile(certFile)
-	if err != nil {
-		return err
-	}
-
-	return g.LoadCAFromBuf(certBytes, keyBytes)
+	return g.setCA(LoadKeyAndCertificateFromFile(keyFile, certFile))
 }
 
 // LoadCAFromBuf loads certificate and private key data from
 // the given slices. Note that both are required to be PEM-encoded.
 func (g *SelfSigner) LoadCAFromBuf(certPEM, keyPEM []byte) error {
-	tlsCert, err := LoadKeyAndCertificate(keyPEM, certPEM)
+	return g.setCA(LoadKeyAndCertificate(keyPEM, certPEM))
+}
+
+func (g *SelfSigner) setCA(tlsCert *tls.Certificate, err error) error {
 	if err != nil {
 		return err
 	}
@@ -110,14 +107,7 @@ func (g *SelfSigner) CAPrivateKey() []byte {
 	return g.caKeyPEM
 }
 
-// GenerateCA creates a deterministic certificate authority.
-// The following fields input are extracted:
-//
-//	NotBefore - mandatory
-//	NotAfter  - mandatory
-//	Subject   - mandatory
-//	IPAddresses - optional
-//	EmailAddresses - optional
+// GenerateCA creates a CA from the subject, validity and addresses in info.
 func (g *SelfSigner) GenerateCA(info *x509.Certificate) error {
 	if info == nil ||
 		info.NotBefore.IsZero() ||
@@ -126,19 +116,16 @@ func (g *SelfSigner) GenerateCA(info *x509.Certificate) error {
 		return errors.New("necessity must not be nil")
 	}
 
-	// generate private-public key pair
 	privateKey, err := g.genPrivateKey()
 	if err != nil {
 		return err
 	}
 
-	// generate serial number
-	serialNumber, err := g.genCASerialNumber()
+	serialNumber, err := (&randSerialNum{}).Generate()
 	if err != nil {
 		return err
 	}
 
-	// copy info
 	ca := &x509.Certificate{
 		NotBefore:      info.NotBefore,
 		NotAfter:       info.NotAfter,
@@ -155,23 +142,19 @@ func (g *SelfSigner) GenerateCA(info *x509.Certificate) error {
 		BasicConstraintsValid: true,
 	}
 
-	// set parent == template so to make it self-signed.
-	// privateKey.PublicKey holds the generated public key.
-	// the returned slice is the certificate in DER encoding.
+	// Use the same template as the parent to self-sign the CA.
 	derBytes, err := x509.CreateCertificate(rand.Reader, ca, ca, &privateKey.PublicKey, privateKey)
 	if err != nil {
-		log.Errorln("x509 CreateCertificate failed:", err)
+		cipherLog.WithError(err).Error("CA certificate creation failed")
 		return err
 	}
 
-	// convert private key to PKCS #8, DER form
 	privateKeyBytes, err := x509.MarshalPKCS8PrivateKey(privateKey)
 	if err != nil {
-		log.Errorln("x509 MarshalPKCS8PrivateKey failed:", err)
+		cipherLog.WithError(err).Error("private key encoding failed")
 		return err
 	}
 
-	// export PEM-formatted cert and private key
 	g.caCertPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
 	g.caKeyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privateKeyBytes})
 
@@ -213,18 +196,10 @@ func (g *SelfSigner) CreateSelfSignedCertificates(descriptors []*Descriptor) (er
 	return nil, count
 }
 
-// CreateSelfSigned creates a certificate based on the given input.
-// The following fields input are extracted:
-//
-//		NotBefore - mandatory
-//		NotAfter  - mandatory
-//		Subject   - mandatory
-//		IPAddresses - optional
-//		EmailAddresses - optional
-//	 DNSNames - optional
+// CreateSelfSigned issues a certificate under the configured CA and returns DER bytes.
 func (g *SelfSigner) CreateSelfSigned(info *x509.Certificate) (cert, key []byte, err error) {
 	if g.caCertificate == nil || g.caPrivateKey == nil {
-		log.Errorln("certificate and key of ca are not initialized yet")
+		cipherLog.Error("CA certificate and key are not initialized")
 		return nil, nil, errors.New("ca certificate and key not valid")
 	}
 
@@ -254,11 +229,10 @@ func (g *SelfSigner) CreateSelfSigned(info *x509.Certificate) (cert, key []byte,
 			x509.ExtKeyUsageServerAuth},
 	}
 
-	// raw DER encoding certificate content
 	cert, err = x509.CreateCertificate(rand.Reader, &template,
 		g.caCertificate, &pk.PublicKey, g.caPrivateKey)
 	if err != nil {
-		log.Errorln("x509 CreateCertificate failed:", err)
+		cipherLog.WithError(err).Error("certificate creation failed")
 		return
 	}
 
@@ -283,64 +257,34 @@ func (g *SelfSigner) encode(t EncodeType, certDER, keyDER []byte) (err error, en
 	}
 }
 
-func (g *SelfSigner) genCASerialNumber() (*big.Int, error) {
-	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
-	sn, err := rand.Int(rand.Reader, serialNumberLimit)
-
-	if err != nil {
-		log.Errorln("generate serial number failed:", err)
-		return nil, err
-	}
-
-	return sn, nil
-}
-
 func (g *SelfSigner) genPrivateKey() (*ecdsa.PrivateKey, error) {
 	key, err := ecdsa.GenerateKey(g.algorithm, g.random)
 	if err != nil {
-		log.Errorln("generate private key failed:", err)
+		cipherLog.WithError(err).Error("private key generation failed")
 		return nil, err
 	}
 
 	return key, nil
 }
 
-// writePemFilePair write a .crt and .key file separately for certificate
-// and private key buffer.
 func (g *SelfSigner) writePemFilePair(file string, cert, key []byte) error {
-	//write pem file for cert, including public key
-	f, err := os.Create(file + ".crt")
-	if err != nil {
-		log.Errorln("create cert pem file failed:", err)
+	if err := os.WriteFile(file+".crt", cert, 0644); err != nil {
+		cipherLog.WithField("path", file+".crt").WithError(err).Error("certificate write failed")
 		return err
 	}
-
-	_, err = f.Write(cert)
-	if err != nil {
-		log.Errorln("write pem file failed:", err)
+	if err := os.WriteFile(file+".key", key, 0600); err != nil {
+		cipherLog.WithField("path", file+".key").WithError(err).Error("private key write failed")
 		return err
 	}
-
-	//write pem file for private key
-	f, err = os.Create(file + ".key")
-	if err != nil {
-		log.Errorln("create key pem file failed:", err)
-		return err
-	}
-
-	_, err = f.Write(key)
-	if err != nil {
-		log.Errorln("write pem file failed:", err)
-		return err
-	}
-
 	return nil
 }
 
+// WriteCACertFiles writes the CA certificate and key using the supplied path prefix.
 func (g *SelfSigner) WriteCACertFiles(file string) error {
 	return g.writePemFilePair(file, g.caCertPEM, g.caKeyPEM)
 }
 
+// WriteFiles writes certificate and key pairs, stopping at the first error.
 func (g *SelfSigner) WriteFiles(descriptors []*Descriptor) error {
 	for _, desc := range descriptors {
 		err := g.writePemFilePair(desc.Name, desc.CertEncoded, desc.KeyEncoded)

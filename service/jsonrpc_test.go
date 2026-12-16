@@ -2,7 +2,7 @@ package service
 
 import (
 	log "github.com/sirupsen/logrus"
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/zourva/pareto/endec/jsonrpc2"
 	"testing"
 	"time"
@@ -27,16 +27,7 @@ func (b *broker) Bind(channels map[string]jsonrpc2.Dispatcher) error {
 }
 
 func (b *broker) Call(channel string, data []byte, to time.Duration) ([]byte, error) {
-	return b.Messager().CallV2(channel, data, to)
-}
-
-func newBroker() *broker {
-	svc := NewMetaService(&Descriptor{
-		Name:     "xxx",
-		Registry: "nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222",
-	})
-
-	return &broker{MetaService: svc}
+	return b.CallMethod(channel, data, to)
 }
 
 type TestReq struct {
@@ -48,15 +39,13 @@ type TestRsp struct {
 }
 
 func TestCallerCallee(t *testing.T) {
-	log.SetLevel(log.DebugLevel)
-
-	mm := EnableMonitor("nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222")
-	assert.NotNil(t, mm)
-
-	//
-	bearer := newBroker()
-	Start(bearer)
-
+	addr := testRegistry(t)
+	require.NotNil(t, EnableMonitor(addr))
+	t.Cleanup(DisableMonitor)
+	bearer := &broker{NewMetaService(&Descriptor{Name: "caller", Registry: addr})}
+	require.NotNil(t, bearer.MetaService)
+	require.True(t, Start(bearer))
+	t.Cleanup(func() { Stop(bearer) })
 	rr := jsonrpc2.NewRouter(bearer)
 
 	// /test/method1 ok
@@ -105,43 +94,19 @@ func TestCallerCallee(t *testing.T) {
 		log.Infoln("it's okay, done")
 	})
 
-	//rr.EnableTrace(true, 1024)
-
-	server := jsonrpc2.NewServer(rr)
-	err := server.Serve()
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	require.NoError(t, jsonrpc2.NewServer(rr).Serve())
 	client := jsonrpc2.NewClient(bearer)
-	rsp, err := client.Invoke(subject, "method1", 30*time.Second, &TestReq{Name: "hello"})
-	t.Log(rsp, err)
-
-	////t.Log(rsp)
-	//var tr TestRsp
-	//rsp.GetObject(&tr)
-	//t.Log(rsp)
-	//assert.Equal(t, tr.Value, "world")
-
-	rsp, err = client.Invoke(subject, "method2", time.Second, &TestReq{Name: "hello"})
-	t.Log(rsp, err)
-
-	rsp, err = client.Invoke(subject, "method3", time.Second, &TestReq{Name: "hello"})
-	t.Log(rsp, err)
-
-	rsp, err = client.Invoke(subject, "method4", time.Second, &TestReq{Name: "hello"})
-	t.Log(rsp, err)
-
-	rsp, err = client.Invoke(subject, "method5", time.Second, &TestReq{Name: "hello"})
-	t.Log(rsp, err)
-
-	rsp, err = client.Invoke("/test1", "method1", time.Second, &TestReq{Name: "hello"})
-	t.Log(rsp, err)
-
-	rsp, err = client.Invoke("/test1", "method2", time.Second, &TestReq{Name: "hello"})
-	t.Log(rsp, err)
-
-	Stop(bearer)
-
-	DisableMonitor()
+	for _, channel := range []string{subject, "/test1"} {
+		rsp, err := client.Invoke(channel, "method1", time.Second, &TestReq{Name: "hello"})
+		require.NoError(t, err)
+		var result TestRsp
+		require.NoError(t, rsp.GetObject(&result))
+		require.NotEmpty(t, result.Value)
+	}
+	for _, name := range []string{"method2", "method3", "method4", "method5"} {
+		_, err := client.Invoke(subject, name, time.Second, &TestReq{Name: "hello"})
+		require.ErrorContains(t, err, "terminated by interceptor")
+	}
+	_, err := client.Invoke("/test1", "method2", time.Second, &TestReq{Name: "hello"})
+	require.NoError(t, err)
 }

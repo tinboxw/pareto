@@ -2,16 +2,17 @@ package node
 
 import (
 	"context"
-	log "github.com/sirupsen/logrus"
+	"math"
+	"net"
+	"time"
+
+	"github.com/sirupsen/logrus"
 	"github.com/zourva/pareto/box"
 	"github.com/zourva/pareto/box/env"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/stats"
-	"math"
-	"net"
-	"time"
 )
 
 // ServerSideCallback defines the callback used by hooks.
@@ -19,23 +20,17 @@ type ServerSideCallback func(*Node)
 
 // ServerSideHooks defines callbacks exposed on server side.
 type ServerSideHooks struct {
-	//called when a certain node is successfully authed
-	OnNodeJoin ServerSideCallback
-
-	//called when stream message received
+	OnNodeJoin   ServerSideCallback
 	OnNodeNasMsg func(*StreamMessage)
-
-	//called when a certain node checked out
-	OnNodeLeave ServerSideCallback
+	OnNodeLeave  ServerSideCallback
 }
 
-// ServerOption func-closure pattern
+// ServerOption configures a server before startup.
 type ServerOption func(agent *Server)
 
-// serverOptions used by server
 type serverOptions struct {
 	network  string
-	endpoint string //listen endpoint
+	endpoint string // listen endpoint
 	hooks    ServerSideHooks
 	cluster  bool
 	raftAddr string
@@ -46,16 +41,11 @@ func defaultServerOptions() serverOptions {
 	return serverOptions{
 		network:  tcpNetwork,
 		endpoint: listenEndpoint,
-		hooks:    ServerSideHooks{},
-		cluster:  false,
 	}
 }
 
-// Server models node of the server side.
-// Based on grpc and protocol buffer v3,
-// we define the s1 interface procedures.
+// Server hosts the S1 gRPC interface.
 type Server struct {
-	//*service.MetaService
 	server  *grpc.Server
 	options serverOptions
 	confMgr ServerConfManager
@@ -82,28 +72,30 @@ func WithClusterMode(ep string, peers []string) ServerOption {
 
 // NewServer creates a node server with the given endpoint and other options.
 func NewServer(endpoint string, opts ...ServerOption) *Server {
+	return newServer(endpoint, env.GetExecFilePath()+"/../etc/node.db", opts...)
+}
+
+func newServer(endpoint, path string, opts ...ServerOption) *Server {
 	if !box.ValidateEndpoint(endpoint) {
 		return nil
 	}
 
 	s := &Server{
-		//MetaService: service.NewMetaService(&service.Config{
-		//	Name:       "s1-server",
-		//	Messager:   nil,
-		//	Registerer: nil,
-		//}),
 		options: defaultServerOptions(),
-		confMgr: NewServerConfManager(env.GetExecFilePath() + "/../etc/node.db"),
+		confMgr: NewServerConfManager(path),
+	}
+	if s.confMgr == nil {
+		return nil
 	}
 
-	s.ssnMgr = newSessionManager(s)
+	s.ssnMgr = newSessionManager()
 	s.options.endpoint = endpoint
 
 	for _, opt := range opts {
 		opt(s)
 	}
 
-	log.Infoln("new node server with endpoint", endpoint)
+	nodeLog.WithField("endpoint", endpoint).Info("server created")
 
 	return s
 }
@@ -112,10 +104,14 @@ func NewServer(endpoint string, opts ...ServerOption) *Server {
 func (s *Server) Start() error {
 	lis, err := net.Listen(s.options.network, s.options.endpoint)
 	if err != nil {
-		log.Errorln("node server failed to listen:", err)
+		nodeLog.WithField("endpoint", s.options.endpoint).WithError(err).Error("server listen failed")
 		return err
 	}
 
+	return s.serve(lis)
+}
+
+func (s *Server) serve(lis net.Listener) error {
 	srv := grpc.NewServer(
 		grpc.StatsHandler(s),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -125,20 +121,17 @@ func (s *Server) Start() error {
 			Time:                  2 * time.Hour,
 			Timeout:               30 * time.Second,
 		}),
-		/*grpc.ChainStreamInterceptor(a.streamInterceptorLogger),
-		grpc.InitialWindowSize(64*1024),
-		grpc.InitialConnWindowSize(16*64*1024),
-		grpc.ChainUnaryInterceptor(a.validator)*/)
+	)
 	RegisterS1ServiceServer(srv, NewServerProto(s))
 	reflection.Register(srv)
 
 	s.server = srv
 
-	log.Infoln("node server started")
+	nodeLog.WithField("endpoint", lis.Addr()).Info("server started")
 
 	// blocks here
 	if err := srv.Serve(lis); err != nil {
-		log.Errorln("node server serve failed:", err)
+		nodeLog.WithError(err).Error("server failed")
 		return err
 	}
 
@@ -155,28 +148,23 @@ func (s *Server) Stop(graceful bool) {
 		s.server.Stop()
 	}
 
-	log.Infoln("node server stopped")
+	_ = s.confMgr.Close()
+	nodeLog.Info("server stopped")
 }
 
-// TagRPC can attach some information to the given context.
-// The context used for the rest lifetime of the RPC will be derived from
-// the returned context.
+// TagRPC returns the original RPC context.
 func (s *Server) TagRPC(ctx context.Context, tag *stats.RPCTagInfo) context.Context {
-	//log.Traceln("see rpc call:", tag.FullMethodName)
 	return ctx
 }
 
-// HandleRPC processes the RPC stats.
+// HandleRPC ignores individual RPC statistics.
 func (s *Server) HandleRPC(ctx context.Context, stats stats.RPCStats) {
-	//log.Traceln("handle rpc call:", ctx.Value(r.ConnId))
 	return
 }
 
 // TagConn prepares a key, using the underlying *stats.ConnTagInfo, for a new session.
 func (s *Server) TagConn(ctx context.Context, connTag *stats.ConnTagInfo) context.Context {
-	log.Infoln("server see connection pair:",
-		connTag.RemoteAddr.String(), "-",
-		connTag.LocalAddr.String())
+	nodeLog.WithFields(logrus.Fields{"remote": connTag.RemoteAddr, "local": connTag.LocalAddr}).Info("connection tagged")
 
 	// piggyback a <session key id, session key> pair when a new connection is created
 	return context.WithValue(ctx, sessionKeyID, connTag)
@@ -185,26 +173,27 @@ func (s *Server) TagConn(ctx context.Context, connTag *stats.ConnTagInfo) contex
 // HandleConn handles creation and deletion of connection sessions (phase I),
 // using the session key prepared by TagConn callback.
 func (s *Server) HandleConn(ctx context.Context, connStats stats.ConnStats) {
-	key := s.ssnMgr.getSessionKey(ctx)
+	key := connectionKey(ctx)
 	if key == nil {
-		log.Errorln("illegal state: no connection tag found")
+		nodeLog.Error("connection tag missing")
 		return
 	}
 
 	switch connStats.(type) {
 	case *stats.ConnBegin:
-		s.ssnMgr.save(key)
-		log.Infof("begin conn %p, #connections = %d", key, s.ssnMgr.size())
+		count := s.ssnMgr.save(key)
+		nodeLog.WithFields(logrus.Fields{"remote": key.RemoteAddr, "connections": count}).Info("connection opened")
 	case *stats.ConnEnd:
-		s.ssnMgr.delete(key)
-		log.Infof("end conn %p, #connections = %d", key, s.ssnMgr.size())
+		count := s.ssnMgr.delete(key)
+		nodeLog.WithFields(logrus.Fields{"remote": key.RemoteAddr, "connections": count}).Info("connection closed")
 	default:
-		log.Infoln("illegal connStats type")
+		nodeLog.Warn("unknown server connection event")
 	}
 
 	return
 }
 
+// Notify currently accepts a notification without publishing it.
 func (s *Server) Notify(join string, data []byte) error {
 	return nil
 }

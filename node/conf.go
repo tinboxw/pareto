@@ -1,22 +1,16 @@
 package node
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	log "github.com/sirupsen/logrus"
-	"github.com/zourva/pareto/box"
-	bolt "go.etcd.io/bbolt"
 	"os"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
-// persistent layer
-type confManager struct {
-	loaded  bool
-	path    string
-	inst    *bolt.DB
-	options *bolt.Options
-}
+type confManager struct{ inst *bolt.DB }
 
 const (
 	confTable = "agentConf"
@@ -24,106 +18,101 @@ const (
 	confKey   = "agentConf"
 )
 
-// Conf defines agent config, static & semi-static & dynamic.
+// Conf records the provisioned identity and its lifetime in Unix seconds.
 type Conf struct {
-	Identity       string `json:"identity"`       //identity of current agent
-	ExpirationTime int64  `json:"expirationTime"` //current provision expiration time
-	ProvisionTime  int64  `json:"provisionTime"`  //initial provision timestamp
-	LastUpdateTime int64  `json:"lastUpdateTime"` //timestamp when recent update of provision info
+	Identity       string `json:"identity"`
+	ExpirationTime int64  `json:"expirationTime"` // current provision expiration time
+	ProvisionTime  int64  `json:"provisionTime"`  // initial provision timestamp
+	LastUpdateTime int64  `json:"lastUpdateTime"` // Time of the last update.
 	RepeatTimes    uint32 `json:"repeatTimes"`    // number of times re-provisioned
 }
 
-// Node defines node info.
+// Node describes a registered node and its latest endpoint.
 type Node struct {
-	Identity   string `json:"identity"`   //identity of a node
-	Status     uint32 `json:"status"`     //node status
-	Endpoint   string `json:"endpoint"`   //current endpoint address
-	ExpireTime uint64 `json:"expireTime"` //identity expiration time, in seconds
-	SignUpTime uint64 `json:"signUpTime"` //sign up timestamp, in seconds
-	SignInTime uint64 `json:"signInTime"` //sign in timestamp, in seconds
-	UpdateTime uint64 `json:"updateTime"` //timestamp when recent update of provision info
+	Identity   string `json:"identity"`
+	Status     uint32 `json:"status"`
+	Endpoint   string `json:"endpoint"`
+	ExpireTime uint64 `json:"expireTime"` // identity expiration time, in seconds
+	SignUpTime uint64 `json:"signUpTime"` // Unix microseconds.
+	SignInTime uint64 `json:"signInTime"` // Unix microseconds.
+	UpdateTime uint64 `json:"updateTime"` // Time of the last update.
 }
 
-// AgentConfManager defines config operations for agent side.
+// AgentConfManager stores the identity provisioned on a node.
 type AgentConfManager interface {
+	Close() error
 	GetConf() *Conf
 	SaveConf(c *Conf) error
 	NeedProvision() bool
 	UpdateProvision(id string, expire uint64) bool
 }
 
-// ServerConfManager defines config operations for node on server side.
+// ServerConfManager stores registration records indexed by node identity.
 type ServerConfManager interface {
+	Close() error
 	GetNode(id string) *Node
 	SaveNode(n *Node) error
 }
 
-// NewAgentConfManager creates a AgentConfManager
-// using the given path as the conf.db file
+// NewAgentConfManager opens an existing database and validates the agent document.
 func NewAgentConfManager(path string) AgentConfManager {
 	cm := newConfManager(path)
-
-	if cm.GetConf() == nil {
-		// write the default data when it's the first time
-		if cm.SaveConf(defaultConf()) != nil {
-			log.Errorln("init conf failed")
-			return nil
-		}
-
-		log.Infoln("conf initialized")
+	if cm == nil {
+		return nil
 	}
-
+	// Initialize only an empty store. Leave malformed data untouched and fail startup.
+	data, err := cm.queryOne(confTable, confKey)
+	if err == nil && data == nil {
+		err = cm.SaveConf(&Conf{})
+	} else if err == nil {
+		err = json.Unmarshal(data, &Conf{})
+	}
+	if err != nil {
+		nodeLog.WithField("path", path).WithError(err).Error("node configuration load failed")
+		_ = cm.Close()
+		return nil
+	}
 	return cm
 }
 
-// NewServerConfManager creates a ServerConfManager
-// using the given path as the conf.db file
+// NewServerConfManager opens an existing node database.
 func NewServerConfManager(path string) ServerConfManager {
-	return newConfManager(path)
+	cm := newConfManager(path)
+	if cm == nil {
+		return nil
+	}
+	return cm
 }
 
 func newConfManager(path string) *confManager {
-	conf := &confManager{
-		loaded:  false,
-		path:    path,
-		options: &bolt.Options{Timeout: 10 * time.Second},
-		inst:    nil,
-	}
-
-	if !conf.load() {
-		log.Errorln("load conf failed")
+	if _, err := os.Stat(path); err != nil {
+		nodeLog.WithField("path", path).WithError(err).Error("configuration database stat failed")
 		return nil
 	}
-
-	return conf
-}
-
-func defaultConf() *Conf {
-	return &Conf{
-		Identity:       "",
-		ExpirationTime: 0,
-		ProvisionTime:  0,
-		LastUpdateTime: 0,
-		RepeatTimes:    0,
+	db, err := bolt.Open(path, 0644, &bolt.Options{Timeout: 10 * time.Second})
+	if err != nil {
+		nodeLog.WithField("path", path).WithError(err).Error("configuration database open failed")
+		return nil
 	}
+	return &confManager{inst: db}
 }
 
+// NeedProvision reports whether the identity is missing or expired.
 func (s *confManager) NeedProvision() bool {
 	c := s.GetConf()
-	id := c.Identity
-
-	if len(id) == 0 {
+	if c.Identity == "" {
 		return true
 	}
 
 	if time.Now().Unix() >= c.ExpirationTime {
-		log.Infoln("identity expired, re-provisioning is needed")
+		nodeLog.Info("identity expired, provisioning required")
 		return true
 	}
 
 	return false
 }
 
+// UpdateProvision records a new identity while retaining the first provisioning time.
 func (s *confManager) UpdateProvision(id string, expire uint64) bool {
 	conf := s.GetConf()
 	conf.Identity = id
@@ -131,7 +120,6 @@ func (s *confManager) UpdateProvision(id string, expire uint64) bool {
 	conf.LastUpdateTime = time.Now().Unix()
 	conf.RepeatTimes++
 
-	// update only when it's written 1st time
 	if conf.ProvisionTime == 0 {
 		conf.ProvisionTime = conf.LastUpdateTime
 	}
@@ -139,134 +127,69 @@ func (s *confManager) UpdateProvision(id string, expire uint64) bool {
 	return s.SaveConf(conf) == nil
 }
 
+// GetConf reads the agent configuration, returning nil on failure.
 func (s *confManager) GetConf() *Conf {
 	b, e := s.queryOne(confTable, confKey)
 	if e != nil {
+		nodeLog.WithField("key", confKey).WithError(e).Error("configuration lookup failed")
 		return nil
 	}
 
 	if b == nil {
-		log.Infoln("conf not found:", confKey)
+		nodeLog.WithField("key", confKey).Info("configuration not found")
 		return nil
 	}
 
 	c := &Conf{}
 	if e = json.Unmarshal(b, c); e != nil {
-		log.Errorln("unmarshal failed", e)
+		nodeLog.WithField("key", confKey).WithError(e).Error("configuration decode failed")
 		return nil
 	}
 
 	return c
 }
 
+// SaveConf persists the agent configuration.
 func (s *confManager) SaveConf(c *Conf) error {
 	b, _ := json.Marshal(c)
 
 	return s.upsert(confTable, confKey, b)
 }
 
+// GetNode looks up a node by identity, returning nil on failure.
 func (s *confManager) GetNode(id string) *Node {
 	b, e := s.queryOne(nodeTable, id)
 	if e != nil {
+		nodeLog.WithField("client_id", id).WithError(e).Error("node lookup failed")
 		return nil
 	}
 
 	if b == nil {
-		log.Infoln("no node found for:", id)
+		nodeLog.WithField("client_id", id).Info("node not found")
 		return nil
 	}
 
 	n := &Node{}
 	if e = json.Unmarshal(b, n); e != nil {
-		log.Errorln("unmarshal failed", e)
+		nodeLog.WithField("client_id", id).WithError(e).Error("node record decode failed")
 		return nil
 	}
 
 	return n
 }
 
+// SaveNode stores a node under its identity.
 func (s *confManager) SaveNode(n *Node) error {
 	b, _ := json.Marshal(n)
 
 	return s.upsert(nodeTable, n.Identity, b)
 }
 
-// Load loads conf from config db file
-func (s *confManager) load() bool {
-	ok, err := box.PathExists(s.path)
-	if !ok {
-		log.Errorln("check path existence failed", err)
-		return false
-	}
-
-	if !s.open() {
-		log.Errorln("open conf file failed")
-		return false
-	}
-
-	//if ok {
-	//	//just loaded
-	//	log.Infoln("conf loaded")
-	//} else {
-	//	// write the default data when it's the first time
-	//	if s.SaveConf(defaultConf()) != nil {
-	//		log.Errorln("init conf failed")
-	//		return false
-	//	}
-	//
-	//	log.Infoln("conf initialized")
-	//}
-	//just loaded
-	log.Infoln("conf loaded")
-
-	s.loaded = true
-
-	return true
-}
-
-// Reset close and delete the db file
-func (s *confManager) reset() error {
-	if err := s.close(); err != nil {
-		log.Errorln("close db error", err)
-		return err
-	}
-
-	if err := os.Remove(s.path); err != nil {
-		log.Errorln("remove db file error", err)
-		return err
-	}
-
-	log.Infoln("factory reset done")
-
-	return nil
-}
-
-// open creates and opens a database at the given path.
-// If the file does not exist then it will be created automatically.
-func (s *confManager) open() bool {
-	dd, err := bolt.Open(s.path, 0644, s.options)
-	if err != nil {
-		log.Errorln("open db failed:", err)
-		return false
-	}
-
-	s.inst = dd
-
-	return true
-}
-
-func (s *confManager) close() error {
-	if s.inst == nil {
-		return nil
-	}
-
-	s.loaded = false
-
-	return s.inst.Close()
-}
+// Close releases the database handle.
+func (s *confManager) Close() error { return s.inst.Close() }
 
 func (s *confManager) upsert(table string, key string, value []byte) error {
-	err := s.inst.Update(func(tx *bolt.Tx) error {
+	return s.inst.Update(func(tx *bolt.Tx) error {
 		b, e := tx.CreateBucketIfNotExists([]byte(table))
 		if e != nil {
 			return fmt.Errorf("create table failed: %s", e)
@@ -274,47 +197,18 @@ func (s *confManager) upsert(table string, key string, value []byte) error {
 
 		return b.Put([]byte(key), value)
 	})
-
-	return err
 }
 
 func (s *confManager) queryOne(table string, key string) ([]byte, error) {
-	var value []byte = nil
+	var value []byte
 	err := s.inst.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(table))
 		if b == nil {
-			return fmt.Errorf("table %s not found", table)
+			return nil
 		}
-
-		value = b.Get([]byte(key))
+		value = bytes.Clone(b.Get([]byte(key)))
 		return nil
 	})
 
 	return value, err
-}
-
-func (s *confManager) queryAll(table string, iterator func(k, v []byte) error) error {
-	err := s.inst.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(table))
-		if b == nil {
-			return fmt.Errorf("table %s not found", table)
-		}
-
-		return b.ForEach(iterator)
-	})
-
-	return err
-}
-
-func (s *confManager) deleteOne(table string, key string) error {
-	err := s.inst.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(table))
-		if b == nil {
-			return fmt.Errorf("table %s not exist", table)
-		}
-
-		return b.Delete([]byte(key))
-	})
-
-	return err
 }

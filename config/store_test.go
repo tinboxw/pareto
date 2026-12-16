@@ -1,123 +1,116 @@
 package config
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestValidator(t *testing.T) {
-	err := GetStore().Load("test.json", Text, Json, "pareto", "root")
-	assert.Nil(t, err)
-	GetStore().Set("key1", 10)
-	GetStore().Set("key2", 10.20)
-	GetStore().Set("key3", -3)
+	s := New()
+	path := filepath.Join(t.TempDir(), "test.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"pareto":{"root":{"key1":10,"key2":10.2,"key3":-3}}}`), 0600))
+	require.NoError(t, s.Load(path, Text, Json, "pareto", "root"))
 
-	Clamp(GetStore(), "key1", GetStore().Int, 20, 30)
-	Clamp(GetStore(), "key2", GetStore().Float64, 5.0, 30)
-	Clamp(GetStore(), "key3", GetStore().Int, -5, 30)
+	Clamp(s, "key1", s.Int, 20, 30)
+	Clamp(s, "key2", s.Float64, 5.0, 30)
+	Clamp(s, "key3", s.Int, -5, 30)
 
-	assert.Equal(t, GetStore().Int("key1"), 20)
-	assert.Equal(t, GetStore().Float64("key2"), 10.2)
-	assert.Equal(t, GetStore().Int("key3"), -3)
+	assert.Equal(t, 20, s.Int("key1"))
+	assert.Equal(t, 10.2, s.Float64("key2"))
+	assert.Equal(t, -3, s.Int("key3"))
 }
 
 func TestDefault(t *testing.T) {
-	err := GetStore().Load("test.json", Text, Json, "pareto", "root")
-	assert.Nil(t, err)
+	previous := store
+	store = New()
+	t.Cleanup(func() { store = previous })
+	dir := t.TempDir()
+	base, service := filepath.Join(dir, "base.json"), filepath.Join(dir, "service.json")
+	require.NoError(t, os.WriteFile(base, []byte(`{"pareto":{"root":{"name":"xxx","keep":"KeepMe"}}}`), 0600))
+	require.NoError(t, os.WriteFile(service, []byte(`{"service":{"name":"agent"}}`), 0600))
 
-	t.Log(GetStore().All())
+	require.NoError(t, GetStore().Load(base, Text, Json, "pareto", "root"))
+	assert.Equal(t, "xxx", String("name"))
+	require.NoError(t, GetStore().Load(service, Text, Json, "service"))
+	assert.Equal(t, "agent", String("name"))
+	assert.Equal(t, "KeepMe", String("keep"))
+}
 
-	assert.Equal(t, String("name"), "xxx")
+func TestStoreNumericGetters(t *testing.T) {
+	previous := store
+	store = New()
+	t.Cleanup(func() { store = previous })
+	require.NoError(t, store.Set("value", 11))
+	require.NoError(t, store.Set("child.value", 22))
+	local := New()
+	require.NoError(t, local.Set("value", 33))
 
-	err = GetStore().Load("agent.json", Text, Json, "service")
-	assert.Nil(t, err)
+	check := func(s *Store, want int) {
+		t.Helper()
+		assert.Equal(t, int32(want), s.Int32("value"))
+		assert.Equal(t, uint(want), s.Uint("value"))
+		assert.Equal(t, uint16(want), s.Uint16("value"))
+		assert.Equal(t, uint32(want), s.Uint32("value"))
+		assert.Equal(t, uint64(want), s.Uint64("value"))
+	}
+	check(local, 33)
+	check(SubStore("child"), 22)
+	check(GetStore(), 11)
+	assert.Equal(t, uint32(11), Uint32("value"))
+}
 
-	t.Log(GetStore().All())
-
-	assert.Equal(t, String("name"), "agent")
-	assert.Equal(t, String("keep"), "KeepMe")
+func TestNewAppliesFlusherOptions(t *testing.T) {
+	failed := errors.New("write failed")
+	calls := 0
+	s := New(
+		nil,
+		WithFlusher("app", func(map[string]any) error {
+			t.Fatal("the last registration should win")
+			return nil
+		}),
+		WithFlusher("app", func(values map[string]any) error {
+			calls++
+			assert.Equal(t, map[string]any{"server.port": 8080}, values)
+			return failed
+		}),
+		WithFlusher("app", nil),
+	)
+	require.NoError(t, s.Set("app.server.port", 8080))
+	require.NoError(t, s.Set("other", 1))
+	require.ErrorIs(t, s.Flush("app"), failed)
+	assert.Equal(t, 1, calls)
+	assert.Error(t, s.Flush("other"))
+	assert.Error(t, New().Flush("app"))
 }
 
 func TestBoltdb(t *testing.T) {
-	s := newStorage("test.db")
-	require.Nil(t, s.open())
+	path := filepath.Join(t.TempDir(), "test.db")
+	doc := []byte(`{"records":[{"n":"0"},{"n":"1"}],"agent":{"courier":{"timeout":100}}}`)
+	writeTestDB(t, path, doc)
 
-	err := s.upsert("global", "config", []byte(`{
-  "lwm2m":{
-	"oma":{},
-	"record":{
-    	"obj00":[{"bn":"/0/0/","n":"0","vs":"xxx:5684"},{"n":"1","vb":true}],
-    	"obj01":[{"bn":"/0/1/","n":"0","vs":"xxx:5684"},{"n":"1","vb":false}]
-	}
-  },
-  "agent":{
-    "monitor":{
-      "healthCheck":"http://localhost:8222/healthz",
-      "networkCheck": {
-		"endpoint": "https://ifconfig.me/ip"
-      }
-    },
-    "courier":{
-      "name":"some-name",
-      "interval": 500,
-      "timeout":  100
-    }
-  }
-}
-`))
-	require.Nil(t, err)
-	require.Nil(t, s.close())
-
-	// test load
+	// Merging the updated subtree must preserve arrays in sibling branches.
 	dbStore := New()
-	require.Nil(t, dbStore.Load("test.db", Boltdb, Json))
-	for k, v := range dbStore.All() {
-		t.Log(k, ":", v)
-	}
-
-	// test sub-store
+	require.NoError(t, dbStore.Load(path, Boltdb, Json))
+	assert.Equal(t, 100, dbStore.Int("agent.courier.timeout"))
 	sub := dbStore.Cut("agent")
-	sub.Set("courier.timeout", 10)
-	sub.Set("newlyadd", "added")
-	for k, v := range sub.All() {
-		t.Log("sub:", k, ":", v)
-	}
-
-	// test merge
-	dbStore.MergeAt(sub, "agent")
+	require.NoError(t, sub.Set("courier.timeout", 10))
+	require.NoError(t, sub.Set("newlyadd", "added"))
+	require.NoError(t, dbStore.MergeAt(sub, "agent"))
 	assert.Equal(t, 10, dbStore.Int("agent.courier.timeout"))
 	assert.Equal(t, "added", dbStore.String("agent.newlyadd"))
-	t.Log(dbStore.Get("lwm2m.record.obj00"))
-	v := dbStore.Get("lwm2m.record.obj00")
-	v0 := v.([]any)[0]
-	t.Log(v0.(map[string]any)["n"])
-	//assert.Equal(t, "0", dbStore.String("lwm2m.obj00.0.n"))
-	//assert.Equal(t, "xxx:5684", dbStore.String("lwm2m.obj00.0.vs"))
-
-	//os.Remove("test.db")
-
+	assert.Equal(t, []any{map[string]any{"n": "0"}, map[string]any{"n": "1"}}, dbStore.Get("records"))
 }
 
-//func TestNewStore(t *testing.T) {
-//	t.Run("normal", func(t *testing.T) {
-//		store, err := NewStore("test.json", "pareto", "root")
-//		assert.Nil(t, err)
-//
-//		assert.Equal(t, store.String("name"), "xxx")
-//
-//		store.Set("service.registry", "nats://127.0.0.1:4222")
-//
-//		err = store.WriteConfigAs("test.yml")
-//		assert.Nil(t, err)
-//
-//	})
-//
-//	t.Run("file-not-exist", func(t *testing.T) {
-//		store, err := NewStore("aaa.json")
-//		assert.NotNil(t, err)
-//		assert.Nil(t, store)
-//
-//		t.Log(err)
-//	})
-//}
+func TestSubStoreFlusher(t *testing.T) {
+	child := SubStore("child")
+	require.NoError(t, child.Set("app.port", 8080))
+	var saved map[string]any
+	WithFlusher("app", func(fields map[string]any) error { saved = fields; return nil })(child)
+	require.NoError(t, child.Flush("app"))
+	require.Equal(t, map[string]any{"port": 8080}, saved)
+}

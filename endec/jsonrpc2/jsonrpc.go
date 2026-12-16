@@ -1,25 +1,22 @@
+// Package jsonrpc2 encodes and routes JSON-RPC 2.0 calls over named channels.
 package jsonrpc2
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	log "github.com/sirupsen/logrus"
 	"reflect"
 	"strconv"
+
+	"github.com/sirupsen/logrus"
 )
 
-const (
-	Version = "2.0"
-)
+var jsonrpcLog = logrus.WithField("component", "jsonrpc")
 
-// RPCRequest represents a JSON-RPC request object.
-//
-//	Method: string containing the method to be invoked
-//	Params: nil or a json object or an json array
-//	ID: message id used to identify request and response pairs.
-//	    Should be unique for every request in a batch request.
-//	Version: must always be set to "2.0" for JSON-RPC version 2.0
-//	See: http://www.jsonrpc.org/specification#request_object
+// Version identifies the supported JSON-RPC wire format.
+const Version = "2.0"
+
+// RPCRequest pairs a method and optional parameters with a request ID.
 type RPCRequest struct {
 	ID      int    `json:"id"`
 	Method  string `json:"method"`
@@ -27,6 +24,7 @@ type RPCRequest struct {
 	Params  any    `json:"params,omitempty"`
 }
 
+// Marshal encodes the message as JSON.
 func (r *RPCRequest) Marshal() ([]byte, error) {
 	return json.Marshal(r)
 }
@@ -47,7 +45,7 @@ func (r *RPCRequest) GetObject(toType any) error {
 	return nil
 }
 
-// String returns the string representation of the request.
+// String formats the message for diagnostics.
 func (r *RPCRequest) String() string {
 	if r == nil {
 		return "nil"
@@ -74,12 +72,24 @@ func NewRequest(id int, method string, params ...any) *RPCRequest {
 	return request
 }
 
-// ParseRequest parses data to get an RPCRequest object.
+// Decode one JSON value without rounding integers in untyped fields.
+func decodeMessage(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if len(bytes.Trim(data[dec.InputOffset():], " \t\r\n")) != 0 {
+		return fmt.Errorf("unexpected data after JSON value")
+	}
+	return nil
+}
+
+// ParseRequest preserves numeric parameters as json.Number for typed decoding.
 func ParseRequest(data []byte) (*RPCRequest, *RPCError) {
 	request := &RPCRequest{}
-	err := json.Unmarshal(data, request)
-	if err != nil {
-		log.Warnln("rpc request params error:", err)
+	if err := decodeMessage(data, request); err != nil {
+		jsonrpcLog.WithError(err).Warn("request decode failed")
 		return nil, NewError(ErrServerInvalidParameters)
 	}
 
@@ -90,13 +100,7 @@ func ParseRequest(data []byte) (*RPCRequest, *RPCError) {
 	return request, nil
 }
 
-// RPCResponse represents a JSON-RPC response object.
-//
-//	Result: holds the result of the rpc call if no error occurred, nil otherwise. can be nil even on success.
-//	Error: holds an RPCError object if an error occurred. must be nil on success.
-//	ID: may always be 0 for single requests. is unique for each request in a batch call (see CallBatch())
-//	Version: must always be set to "2.0" for JSON-RPC version 2.0
-//	See: http://www.jsonrpc.org/specification#response_object
+// RPCResponse carries the result or error for a request.
 type RPCResponse struct {
 	ID      int       `json:"id"`
 	Version string    `json:"jsonrpc"`
@@ -104,6 +108,7 @@ type RPCResponse struct {
 	Error   *RPCError `json:"error,omitempty"`
 }
 
+// String formats the message for diagnostics.
 func (r *RPCResponse) String() string {
 	if r == nil {
 		return "nil"
@@ -197,10 +202,11 @@ func (r *RPCResponse) GetObject(toType any) error {
 	return nil
 }
 
+// Marshal encodes the message as JSON.
 func (r *RPCResponse) Marshal() ([]byte, error) {
 	b, err := json.Marshal(r)
 	if err != nil {
-		log.Debug("jsonrpc response marshal error:", err)
+		jsonrpcLog.WithError(err).Debug("response encoding failed")
 		return nil, err
 	}
 
@@ -219,10 +225,12 @@ func NewResponse(request *RPCRequest, data any) *RPCResponse {
 	return response
 }
 
+// NewErrorResponseWithCodeOnly uses the default message for code.
 func NewErrorResponseWithCodeOnly(code int) *RPCResponse {
 	return NewErrorResponse(code, ErrCodeString[code])
 }
 
+// NewErrorResponseWithErr wraps err in a JSON-RPC response.
 func NewErrorResponseWithErr(err *RPCError) *RPCResponse {
 	return &RPCResponse{
 		Error:   err,
@@ -242,49 +250,37 @@ func NewErrorResponse(code int, msg string) *RPCResponse {
 		}
 	}
 
-	response := &RPCResponse{
-		Error:   NewErrorWithMsg(code, msg),
-		Version: Version,
-	}
-
-	return response
+	return NewErrorResponseWithErr(NewErrorWithMsg(code, msg))
 }
 
-// ParseResponse parses data to get an RPCResponse object.
+// ParseResponse preserves numeric results as json.Number for typed decoding.
 func ParseResponse(data []byte) (*RPCResponse, error) {
 	response := &RPCResponse{}
-	err := json.Unmarshal(data, response)
-	if err != nil {
-		log.Debug("rpc request params error:", err)
+	if err := decodeMessage(data, response); err != nil {
+		jsonrpcLog.WithError(err).Debug("response decode failed")
 		return nil, NewError(ErrServerInvalidParameters)
 	}
 
 	return response, nil
 }
 
-// RPCError represents a JSON-RPC error object if an RPC error occurred.
-//
-//	Code: holds the error code
-//	Message: holds a short error message
-//	Data: holds additional error data, may be nil
-//	See: http://www.jsonrpc.org/specification#error_object
+// RPCError carries a numeric code and message.
 type RPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-// Error function is provided to be used as error object.
+// Error formats the error code and message.
 func (e *RPCError) Error() string {
 	return strconv.Itoa(e.Code) + ":" + e.Message
 }
 
+// NewError creates an error with the default message for code.
 func NewError(code int) *RPCError {
-	return &RPCError{
-		Code:    code,
-		Message: ErrCodeString[code],
-	}
+	return NewErrorWithMsg(code, ErrCodeString[code])
 }
 
+// NewErrorWithMsg creates an error with the supplied code and message.
 func NewErrorWithMsg(code int, msg string) *RPCError {
 	return &RPCError{
 		Code:    code,
@@ -292,76 +288,42 @@ func NewErrorWithMsg(code int, msg string) *RPCError {
 	}
 }
 
+// JSON-RPC accepts an object or an array. Wrap a single scalar in an array.
 func parseParams(params ...any) any {
-	if params == nil {
+	if len(params) == 0 {
 		return nil
 	}
-
-	var finalParams any
-	switch len(params) {
-	case 0:
-		return nil // returns nil when no params provided
-	case 1: // assume an JSON object or a single element array
-		if params[0] != nil {
-			var typeOf reflect.Type
-
-			// skip non-nil pointers
-			for typeOf = reflect.TypeOf(params[0]); typeOf != nil && typeOf.Kind() == reflect.Ptr; typeOf = typeOf.Elem() {
-			}
-
-			if typeOf != nil {
-				// now check if we can directly marshal the type or if it must be wrapped in an array
-				switch typeOf.Kind() {
-				// for these types we just do nothing, since value of p is already unwrapped from the array params
-				case reflect.Struct:
-					finalParams = params[0]
-				case reflect.Array:
-					finalParams = params[0]
-				case reflect.Slice:
-					finalParams = params[0]
-				case reflect.Interface:
-					finalParams = params[0]
-				case reflect.Map:
-					finalParams = params[0]
-				default: // everything else must stay in an array (int, string, etc)
-					finalParams = params
-				}
-			}
-		} else {
-			finalParams = params
-		}
-	default: // if more than one parameter was provided, treat as an array
-		finalParams = params
+	if len(params) != 1 || params[0] == nil {
+		return params
 	}
-
-	return finalParams
+	t := reflect.TypeOf(params[0])
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Struct, reflect.Array, reflect.Slice, reflect.Interface, reflect.Map:
+		return params[0]
+	default:
+		return params
+	}
 }
 
-//-32700 ---> parse error. not well formed
-//-32701 ---> parse error. unsupported encoding
-//-32702 ---> parse error. invalid character for encoding
-//-32600 ---> server error. invalid xml-rpc. not conforming to spec.
-//-32601 ---> server error. requested method not found
-//-32602 ---> server error. invalid method parameters
-//-32603 ---> server error. internal xml-rpc error
-//-32500 ---> application error
-//-32400 ---> system error
-//-32300 ---> transport error
-
+// RPC error codes use the positive values expected by existing callers.
 const (
 	ErrParseNotWellFormed            = 32700
 	ErrParseUnsupportedEncoding      = 32701
 	ErrParseInvalidCharacterEncoding = 32702
-	ErrServerInvalid                 = 32600 //server side(callee side) error
+	ErrServerInvalid                 = 32600 // server side(callee side) error
 	ErrServerMethodNotFound          = 32601
 	ErrServerInvalidParameters       = 32602
 	ErrServerInternal                = 32603
 	ErrServerInvalidMessageId        = 32604
-	ErrApplicationError              = 32500 //application side(caller side) error
+	ErrApplicationError              = 32500 // application side(caller side) error
 	ErrSystemError                   = 32400
 	ErrTransportError                = 32300
 )
 
+// ErrCodeString maps RPC error codes to default messages.
 var ErrCodeString = map[int]string{
 	ErrParseNotWellFormed:            "parse error: message malformed",
 	ErrParseUnsupportedEncoding:      "parse error: unsupported encoding",

@@ -1,3 +1,4 @@
+// Package res defines shared node topics and translation resources.
 package res
 
 import (
@@ -6,28 +7,20 @@ import (
 	"golang.org/x/text/language"
 )
 
-// Dictionary provides key-value based mappings,
-// and support i18n.
+// Dictionary holds localized messages.
 type Dictionary struct {
 	bundle *i18n.Bundle
 }
 
-// NewDictionary creates a dictionary.
+// NewDictionary loads cn.toml with English as the default language.
 func NewDictionary() *Dictionary {
-	d := &Dictionary{}
-
 	bundle := i18n.NewBundle(language.English)
 	bundle.RegisterUnmarshalFunc("toml", toml.Unmarshal)
 	bundle.LoadMessageFile("cn.toml")
 
-	i18n.NewLocalizer(bundle, "en")
-
-	d.bundle = bundle
-
-	return d
+	return &Dictionary{bundle: bundle}
 }
 
-// Load loads kv mappings from file or db.
+// Load is reserved for explicit resource loading and currently does nothing.
 func (d *Dictionary) Load() {
-
 }

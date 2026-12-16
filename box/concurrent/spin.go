@@ -1,3 +1,4 @@
+// Package concurrent implements a spin lock for short critical sections.
 package concurrent
 
 import (
@@ -32,9 +33,7 @@ func (l *spinLock) Unlock() {
 	atomic.StoreUintptr(&l.lock, 0)
 }
 
-// NewSpinLock creates a spin lock.
-//
-// NOTE: It is NOT re-entrant.
+// NewSpinLock returns a non-reentrant lock. Do not copy it after first use.
 func NewSpinLock() sync.Locker {
 	var lock spinLock
 	return &lock

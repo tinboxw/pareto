@@ -16,8 +16,8 @@ Features:
   - [x] loop controller 
   - [x] state machine
 - [ ] network topology
-  - [x] MQTT broker embedded based on [Mochi](https://github.com/mochi-co/mqtt/server)
-  - [x] MQTT client based on [paho](https://github.com/eclipse/paho.golang/paho)
+  - [x] Loopback embedded NATS server in [broker/natsserver](broker/README.md)
+  - [x] [MQTT 5.0 client](broker/README.md) via `transport.OpenMQTT`
   - [x] MQ client based on [nats]()
   - [x] RPC server based on [msgpack-rpc](#)
   - [x] RPC client based on [msgpack-rpc](#)

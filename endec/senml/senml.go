@@ -1,12 +1,13 @@
+// Package senml encodes, validates and resolves SenML records.
 package senml
 
 import (
 	"encoding/xml"
 	"errors"
-	jsoniter "github.com/json-iterator/go"
 	"sort"
 
 	"github.com/fxamacker/cbor/v2"
+	jsoniter "github.com/json-iterator/go"
 )
 
 const (
@@ -73,20 +74,22 @@ type Pack struct {
 	Records []Record `xml:"senml"`
 }
 
+// Len returns the record count.
 func (p *Pack) Len() int {
 	return len(p.Records)
 }
 
+// Less compares record times.
 func (p *Pack) Less(i, j int) bool {
 	return p.Records[i].Time < p.Records[j].Time
 }
 
+// Swap exchanges two records.
 func (p *Pack) Swap(i, j int) {
 	p.Records[i], p.Records[j] = p.Records[j], p.Records[i]
 }
 
-// Decode takes a SenML message in the given format and parses it and decodes it
-// into the returned SenML record.
+// Decode decodes and validates a SenML pack.
 func Decode(msg []byte, format Format) (Pack, error) {
 	var p Pack
 	switch format {
@@ -111,6 +114,7 @@ func Decode(msg []byte, format Format) (Pack, error) {
 	return p, Validate(p)
 }
 
+// DecodeAndNormalize decodes records and resolves inherited base fields.
 func DecodeAndNormalize(msg []byte, format Format) (Pack, error) {
 	p, err := Decode(msg, format)
 	if err != nil {
@@ -145,6 +149,7 @@ func Normalize(p Pack) (Pack, error) {
 		return Pack{}, err
 	}
 	records := make([]Record, len(p.Records))
+	var version uint
 	var bname string
 	var btime float64
 	var bsum float64
@@ -174,9 +179,12 @@ func Normalize(p Pack) (Pack, error) {
 		if r.Value != nil && r.BaseValue != 0 {
 			*r.Value = r.BaseValue + *r.Value
 		}
-		// If the version is default, it must not be present in resolved records.
-		// Validate method takes care that the version is the same on all the records.
-		if r.BaseVersion == defaultVersion {
+		// Each resolved record carries its own non-default version.
+		if r.BaseVersion != 0 {
+			version = r.BaseVersion
+		}
+		r.BaseVersion = version
+		if version == defaultVersion {
 			r.BaseVersion = 0
 		}
 

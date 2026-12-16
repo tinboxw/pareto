@@ -6,19 +6,17 @@ const (
 	servicing      = "servicing"
 	restarting     = "restarting"
 	stoppingState  = "stopping"
-	//stoppedState   = "stopped"
 )
 
 const (
-	listenEndpoint  = ":21985"
-	connectEndpoint = "127.0.0.1:21985"
-	tcpNetwork      = "tcp"
-	emptyString     = ""
+	listenEndpoint = ":21985"
+	tcpNetwork     = "tcp"
+	emptyString    = ""
 
 	agentStateMachine = "Agent"
 )
 
-// to suppress golint
+// A private key type avoids collisions with application context values.
 type contextKey string
 
 const (
@@ -27,9 +25,9 @@ const (
 )
 
 const (
-	minInterval = 10        //10 milliseconds
-	maxInterval = 10 * 1000 //10 seconds
-	defInterval = 1000      //1 second
+	minInterval = 10        // 10 milliseconds
+	maxInterval = 10 * 1000 // 10 seconds
+	defInterval = 1000      // 1 second
 )
 
 const (

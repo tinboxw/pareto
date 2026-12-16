@@ -1,3 +1,4 @@
+// Package format prints command output to standard error.
 package format
 
 import (
@@ -5,20 +6,22 @@ import (
 	"os"
 )
 
+// PrintPerLine writes each argument on its own line with optional one-based numbering.
 func PrintPerLine(showNumber bool, args ...string) {
 	for i, arg := range args {
 		if showNumber {
-			_, _ = fmt.Fprintln(os.Stderr, i+1, arg)
+			fmt.Fprintln(os.Stderr, i+1, arg)
 		} else {
-			_, _ = fmt.Fprintln(os.Stderr, arg)
+			fmt.Fprintln(os.Stderr, arg)
 		}
 	}
 }
 
+// PrintOneLine writes each argument followed by a space, then a newline.
 func PrintOneLine(args ...string) {
 	for _, arg := range args {
-		_, _ = fmt.Fprint(os.Stderr, arg, " ")
+		fmt.Fprint(os.Stderr, arg, " ")
 	}
 
-	_, _ = fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(os.Stderr)
 }

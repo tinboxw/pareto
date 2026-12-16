@@ -1,81 +1,53 @@
 package service
 
-import "fmt"
+// Registry is the service name reserved for discovery.
+const Registry = "registry"
 
+// Heartbeat defaults use seconds for durations and intervals for thresholds.
 const (
-	Registry = "registry"
+	StatusReportInterval = 5 // seconds
+	StatusLostThreshold  = 3 // Missed heartbeats before marking a service offline.
+	StatusCheckInterval  = 5 // seconds
+	StatusQueryTimeout   = 2 // seconds
+	ReviveWaitThreshold  = 3 // Additional intervals before removing an offline service.
 )
 
+// Registry subjects for queries, heartbeats, change notifications and private requests.
 const (
-	StatusReportInterval = 5 //seconds
-	StatusLostThreshold  = 3 //3 intervals to wait before treat service as offline
-	StatusCheckInterval  = 5 //seconds
-	StatusQueryTimeout   = 2 //seconds
-	ReviveWaitThreshold  = 3 //another 3 intervals to wait before purge offline services
-)
-
-const (
-	//EndpointServiceInfo is bound as an RR endpoint accepting
-	// registration and querying request from services.
-	EndpointServiceInfo = "/registry-center/service/info"
-
-	//EndpointServiceStatus is bound as a PS endpoint accepting only
-	//status periodically reported by services.
-	EndpointServiceStatus = "/registry-center/service/status"
-
-	//EndpointServiceNotice is bound as a PS endpoint publishing only
-	//service status changing events.
-	EndpointServiceNotice = "/registry-center/service/notice"
-
-	//EndpointServiceRRHandlePrefix is an RR endpoint prefix which comprises
-	//the unique endpoint of each registered service, in format: prefix + name,
-	//to accept RR message from the registry.
+	EndpointServiceInfo           = "/registry-center/service/info"
+	EndpointServiceStatus         = "/registry-center/service/status"
+	EndpointServiceNotice         = "/registry-center/service/notice"
 	EndpointServiceRRHandlePrefix = "/registry-center/service/handle/"
 )
 
+// Registry query method names.
 const (
-	Register        = "Register"
-	ReportStatus    = "ReportStatus"
 	QueryStatus     = "QueryStatus"
 	QueryStatusList = "QueryStatusList"
 )
 
-type RegisterReq struct {
-	Name          string `json:"name"`
-	State         State  `json:"state"`
-	Ready         bool   `json:"ready"`
-	CheckInterval uint32 `json:"checkInterval,omitempty"`
-	AllowFailures uint32 `json:"allowFailures,omitempty"`
-}
-
-type RegisterRsp struct {
-}
-
-type ReportStatusReq struct {
-	Status *Status `json:"status"`
-}
-
-type ReportStatusRsp struct {
-}
-
+// QueryStatusReq selects one service by name.
 type QueryStatusReq struct {
 	Name string `json:"name"`
 }
 
+// QueryStatusRsp carries the requested service snapshot.
 type QueryStatusRsp struct {
 	Status *Status `json:"status"`
 }
 
+// QueryStatusListReq selects services in order. An empty selection requests all services.
 type QueryStatusListReq struct {
 	// names of services observed
 	Observed []string `json:"observed"`
 }
 
+// QueryStatusListRsp contains the matching service snapshots.
 type QueryStatusListRsp struct {
 	List *StatusList `json:"list"`
 }
 
-// State defines service liveliness state.
+// State describes a service lifecycle independently of readiness.
 type State int
 
 const (
@@ -86,6 +58,7 @@ const (
 	Stopped                // stopping -> stopped
 )
 
+// String returns the lowercase state name or "unknown".
 func (s State) String() string {
 	switch s {
 	case Servicing:
@@ -110,13 +83,7 @@ type Endpoint struct {
 	Method  string
 }
 
-// SerializedName returns the path-like name of the method, i.e.:
-//
-//	service.object.method
-//
-// e.g.:
-//
-//	webserver/cookie/get
+// SerializedName joins service, object and method with slashes.
 func (r *Endpoint) SerializedName() string {
-	return fmt.Sprintf("%s/%s/%s", r.Service, r.Object, r.Method)
+	return r.Service + "/" + r.Object + "/" + r.Method
 }

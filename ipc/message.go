@@ -2,69 +2,69 @@ package ipc
 
 import (
 	"errors"
-	log "github.com/sirupsen/logrus"
+
+	"github.com/sirupsen/logrus"
 )
 
-// Messager is a communication endpoint peer,
-// which combines messaging patterns, namely Bus and RPC.
-// It acts as an RPC server or client,
-// a BUS subscriber or BUS publisher, or both.
+var ipcLog = logrus.WithField("component", "ipc")
+
+// Messager combines the configured event and RPC transports.
 type Messager struct {
 	Bus
 	RPC
 }
 
+// MessagerConf selects one or both messaging patterns.
 type MessagerConf struct {
 	BusConf *BusConf
 	RpcConf *RPCConf
 }
 
-// NewMessager creates a messager using the given config.
-//
-//	NOTE:
-//	Bus endpoint will be created iff BusConf is not nil.
-//	RPC channel will be created iff RPCConf is not nil.
-//
-// Returns nil when both conf are nil.
+// NewMessager opens only configured transports and releases them on partial failure.
 func NewMessager(conf *MessagerConf) (*Messager, error) {
 	if conf == nil || (conf.BusConf == nil && conf.RpcConf == nil) {
-		log.Errorln("conf is nil, cannot create a messager")
-		return nil, errors.New("messager config is invalid")
+		err := errors.New("empty messager configuration")
+		ipcLog.WithError(err).Error("messager creation failed")
+		return nil, err
 	}
-
-	var bus Bus
+	m := new(Messager)
 	var err error
-	if conf.BusConf != nil {
-		if bus, err = NewBus(conf.BusConf); err != nil {
-			log.Errorln("NewBus failed")
+	if bus := conf.BusConf; bus != nil {
+		entry := ipcLog.WithFields(logrus.Fields{"name": bus.Name, "type": bus.Type})
+		if m.Bus, err = NewBus(bus); err != nil {
+			entry.WithError(err).Error("bus creation failed")
 			return nil, err
 		}
-
-		log.Infof("type %d bus endpoint %s(%p) created",
-			conf.BusConf.Type, conf.BusConf.Name, bus)
-	} else {
-		log.Infoln("bus endpoint creation skipped")
+		entry.Info("bus created")
 	}
-
-	var rpc RPC
-	if conf.RpcConf != nil {
-		if rpc, err = NewRPC(conf.RpcConf); err != nil {
-			log.Errorln("NewRPC failed")
+	if rpc := conf.RpcConf; rpc != nil {
+		entry := ipcLog.WithFields(logrus.Fields{"name": rpc.Name, "type": rpc.Type})
+		if m.RPC, err = NewRPC(rpc); err != nil {
+			m.Close()
+			entry.WithError(err).Error("RPC creation failed")
 			return nil, err
 		}
-
-		log.Infof("type %d rpc channel %s(%p) created",
-			conf.RpcConf.Type, conf.RpcConf.Name, rpc)
-	} else {
-		log.Infoln("rpc channel creation skipped")
+		entry.Info("RPC created")
 	}
-
-	m := &Messager{
-		Bus: bus,
-		RPC: rpc,
-	}
-
-	log.Infof("messager %p is created", m)
-
+	ipcLog.WithFields(logrus.Fields{"bus": m.Bus != nil, "rpc": m.RPC != nil}).Info("messager created")
 	return m, nil
+}
+
+// IsClosed reports whether any configured transport reports a permanent close.
+// A disconnected NATS client can still reconnect.
+func (m *Messager) IsClosed() bool {
+	type endpoint interface{ IsClosed() bool }
+	bus, _ := m.Bus.(endpoint)
+	rpc, _ := m.RPC.(endpoint)
+	return (bus != nil && bus.IsClosed()) || (rpc != nil && rpc.IsClosed())
+}
+
+// Close releases all transports opened by this endpoint.
+func (m *Messager) Close() {
+	if m.Bus != nil {
+		m.Bus.Close()
+	}
+	if m.RPC != nil {
+		m.RPC.Close()
+	}
 }

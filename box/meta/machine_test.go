@@ -103,3 +103,30 @@ func TestStateMachineExecutesActionsAndStops(t *testing.T) {
 		t.Fatal("stopping action never triggered")
 	}
 }
+
+func TestConcurrentStateTransitions(t *testing.T) {
+	sm := newTestMachine(50 * time.Microsecond)
+	entered := make(chan struct{}, 1)
+	mark := func(any) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	assert.True(t, sm.RegisterStates([]*State[string]{
+		{Name: "first", Action: mark}, {Name: "second", Action: mark}, {Name: "stop"},
+	}))
+	if !sm.Startup() {
+		t.Fatal("startup failed")
+	}
+	defer sm.Shutdown()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("no tick")
+	}
+	for range 1000 {
+		sm.MoveToState("second")
+		sm.MoveToState("first")
+	}
+}

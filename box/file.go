@@ -2,18 +2,16 @@ package box
 
 import (
 	"fmt"
-	log "github.com/sirupsen/logrus"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/sirupsen/logrus"
 )
 
-// PathExists returns true if path exist,
-// false with nil error if path doesn't exist,
-// or the error occurred when check the existence.
-// Note that existence is not determined if any error other
-// than NotExist occurred, so the returned false must not be
-// interpreted as NotExist.
+var boxLog = logrus.WithField("component", "box")
+
+// PathExists reports whether path exists. A missing path returns false and no error.
 func PathExists(path string) (bool, error) {
 	_, err := os.Stat(path)
 
@@ -25,37 +23,28 @@ func PathExists(path string) (bool, error) {
 		return false, nil
 	}
 
-	log.Errorln("error when check stat of", path, err)
+	boxLog.WithField("path", path).WithError(err).Error("file stat failed")
 
 	return false, err
 }
 
-// GetWorkingDir returns the base dir path of the
-// executable that is calling this function.
+// GetWorkingDir returns the absolute directory of os.Args[0] with forward slashes.
 func GetWorkingDir() string {
 	dir, err := filepath.Abs(filepath.Dir(os.Args[0]))
 	if err != nil {
-		log.Errorln("error when get working dir", err)
+		boxLog.WithError(err).Error("working directory lookup failed")
 	}
 
-	return strings.Replace(dir, "\\", "/", -1)
+	return strings.ReplaceAll(dir, "\\", "/")
 }
 
-// ProcessExists returns true & nil if exists, or
-// false & error when error, or,
-// false & nil when not exists
+// ProcessExists checks for a process entry under /proc.
 func ProcessExists(pid uint32) (bool, error) {
 	_, err := os.FindProcess(int(pid))
 	if err != nil {
 		return false, err
 	}
 
-	path := fmt.Sprintf("/proc/%d", pid)
-	_, err = os.Stat(path)
-	if err != nil {
-		//ok, not exist
-		return false, nil
-	}
-
-	return true, nil
+	_, err = os.Stat(fmt.Sprintf("/proc/%d", pid))
+	return err == nil, nil
 }

@@ -1,71 +1,94 @@
 package service
 
 import (
-	log "github.com/sirupsen/logrus"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"os"
-	"os/signal"
-	"syscall"
+	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/zourva/pareto/ipc"
 )
 
+// Business services such as DTU own their Close method.
+type deviceService struct{ *MetaService }
+
+func (*deviceService) Close() error { return nil }
+
+var _ Service = (*deviceService)(nil)
+
 func TestNewMetaService(t *testing.T) {
-	assert.Nil(t, NewMetaService(&Descriptor{"", ""}))
-	assert.Nil(t, NewMetaService(&Descriptor{"test", ""}))
-	s := NewMetaService(&Descriptor{"test", "nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222"})
-	assert.NotNil(t, s)
-	assert.Equal(t, s.Name(), "test")
+	require.True(t, New(&Descriptor{}) == nil, "New must not wrap a nil *MetaService")
+	require.Nil(t, NewMetaService(&Descriptor{}))
+	require.Nil(t, NewMetaService(&Descriptor{Name: "test"}))
+	s := NewMetaService(&Descriptor{Name: "test", Registry: testRegistry(t)})
+	require.NotNil(t, s)
+	t.Cleanup(s.CloseMessaging)
+	require.Equal(t, "test", s.Name())
 }
 
 func TestWatch(t *testing.T) {
-	log.SetLevel(log.DebugLevel)
+	addr := testRegistry(t)
+	m := EnableMonitor(addr)
+	require.NotNil(t, m)
+	t.Cleanup(DisableMonitor)
+	watcher := NewMetaService(&Descriptor{Name: "watcher", Registry: addr})
+	require.NotNil(t, watcher)
+	t.Cleanup(watcher.CloseMessaging)
+	seen := make(chan *Status, 12)
+	require.NoError(t, watcher.Watch(func(s *Status) { seen <- s }, "watched"))
+	require.NoError(t, watcher.Messager().Bus.(*ipc.NatsBus).Flush())
+	s := NewMetaService(&Descriptor{Name: "watched", Registry: addr},
+		WithStatusConfig(&StatusConf{Interval: 60}))
+	require.NotNil(t, s)
+	require.NoError(t, s.SetMetrics(map[string]any{"ok": true, "id": uint64(9007199254740993)}))
+	require.True(t, Start(s))
+	t.Cleanup(func() {
+		if s.State() != Stopped {
+			Stop(s)
+		}
+	})
+	require.False(t, s.Ready())
+	expect := func(state State, ready bool) {
+		t.Helper()
+		select {
+		case got := <-seen:
+			require.Equal(t, state, got.State)
+			require.Equal(t, ready, got.Ready)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("missing %s notice (ready=%v)", state, ready)
+		}
+	}
+	expect(Starting, false)
+	expect(Servicing, false)
+	got := watcher.Registrar().QueryStatus("watched")
+	require.Equal(t, m.GetStatus("watched"), got)
+	require.Equal(t, json.Number("9007199254740993"), got.Metrics.(map[string]any)["id"])
+	list := watcher.Registrar().QueryStatusList([]string{"watched"})
+	require.NotNil(t, list)
+	require.Equal(t, []*Status{m.GetStatus("watched")}, list.Services)
+	s.SetReady(true)
+	expect(Servicing, true)
+	s.SetReady(true)
+	s.SetReady(false)
+	expect(Servicing, false)
+	s.SetReady(true)
+	expect(Servicing, true)
+	Stop(s)
+	expect(Stopping, false)
+	expect(Stopped, false)
+	require.False(t, s.Ready())
+	require.Eventually(t, func() bool { return m.GetStatus("watched") == nil }, time.Second, 10*time.Millisecond)
+}
 
-	mm := EnableMonitor("nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222")
-	require.NotNil(t, mm)
+type failedService struct{ *MetaService }
 
-	time.Sleep(5 * time.Second)
+func (s *failedService) Startup() bool { s.SetReady(true); return false }
 
-	w := NewMetaService(&Descriptor{"watcher", "nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222"})
-	require.NotNil(t, w)
-
-	w1 := NewMetaService(&Descriptor{"watched1", "nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222"})
-	require.NotNil(t, w1)
-
-	w2 := NewMetaService(&Descriptor{"watched2", "nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222"})
-	require.NotNil(t, w2)
-
-	w3 := New(&Descriptor{"watched3", "nats://dag0HTXl4RGg7dXdaJwbC8@localhost:4222"},
-		WithPrivateChannelHandler(func(data []byte) ([]byte, error) {
-			return nil, nil
-		}))
-
-	err := w.Watch(func(status *Status) {
-		t.Logf("service %s state changed: %v", status.Name, status)
-	}, "watched1", "watched2")
-	require.Nil(t, err)
-
-	Start(w1)
-	Start(w2)
-	Start(w3)
-	Start(w)
-
-	time.Sleep(5 * time.Second)
-
-	w1.SetReady(false)
-	w2.SetReady(false)
-
-	time.Sleep(3 * time.Second)
-
-	exit := make(chan os.Signal, 1)
-	signal.Notify(exit, os.Interrupt, os.Kill, syscall.SIGTERM, syscall.SIGQUIT)
-
-	// hold
-	<-exit
-
-	Stop(w1)
-	Stop(w2)
-	Stop(w)
-	DisableMonitor()
+func TestFailedStartupReleasesConnections(t *testing.T) {
+	s := &failedService{NewMetaService(&Descriptor{Name: "probe", Registry: testRegistry(t)})}
+	require.False(t, Start(s))
+	require.False(t, s.Ready())
+	require.Equal(t, Stopped, s.State())
+	require.True(t, s.Messager().Bus.(*ipc.NatsBus).IsClosed())
+	require.True(t, s.Messager().RPC.(*ipc.NatsRPC).IsClosed())
 }

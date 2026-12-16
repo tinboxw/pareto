@@ -1,86 +1,30 @@
 package box
 
-// MaxI64 returns max(a,b)
-func MaxI64(a, b int64) int64 {
-	if a >= b {
-		return a
-	}
+// MaxI64 returns the larger integer.
+func MaxI64(a, b int64) int64 { return max(a, b) }
 
-	return b
-}
+// MaxI32 returns the larger integer.
+func MaxI32(a, b int32) int32 { return max(a, b) }
 
-// MaxI32 returns max(a,b)
-func MaxI32(a, b int32) int32 {
-	if a > b {
-		return a
-	}
+// MaxInt returns the larger integer.
+func MaxInt(a, b int) int { return max(a, b) }
 
-	return b
-}
+// MaxU64 returns the larger integer.
+func MaxU64(a, b uint64) uint64 { return max(a, b) }
 
-// MaxInt returns max(a,b)
-func MaxInt(a, b int) int {
-	if a > b {
-		return a
-	}
+// MaxU32 returns the larger integer.
+func MaxU32(a, b uint32) uint32 { return max(a, b) }
 
-	return b
-}
+// MaxUInt returns the larger integer.
+func MaxUInt(a, b uint) uint { return max(a, b) }
 
-// MaxU64 returns max(a,b)
-func MaxU64(a, b uint64) uint64 {
-	if a >= b {
-		return a
-	}
+// ClampI32 limits val to [min, max].
+func ClampI32(min, max, val int32) int32 { return Clamp(&val, min, max) }
 
-	return b
-}
+// ClampU32 limits val to [min, max].
+func ClampU32(min, max, val uint32) uint32 { return Clamp(&val, min, max) }
 
-// MaxU32 returns max(a,b)
-func MaxU32(a, b uint32) uint32 {
-	if a > b {
-		return a
-	}
-
-	return b
-}
-
-// MaxUInt returns max(a,b)
-func MaxUInt(a, b uint) uint {
-	if a > b {
-		return a
-	}
-
-	return b
-}
-
-// ClampI32 returns the value rounded to [min, max]
-func ClampI32(min, max, val int32) int32 {
-	if val < min {
-		return min
-	}
-
-	if val > max {
-		return max
-	}
-
-	return val
-}
-
-// ClampU32 returns the value rounded to [min, max]
-func ClampU32(min, max, val uint32) uint32 {
-	if val < min {
-		return min
-	}
-
-	if val > max {
-		return max
-	}
-
-	return val
-}
-
-// AbsI64 returns |x|
+// AbsI64 returns the magnitude of v.
 func AbsI64(v int64) uint64 {
 	if v > 0 {
 		return uint64(v)

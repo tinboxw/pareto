@@ -7,7 +7,6 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
-	log "github.com/sirupsen/logrus"
 )
 
 func pkcs5Padding(cipherText []byte, blockSize int) []byte {
@@ -16,62 +15,37 @@ func pkcs5Padding(cipherText []byte, blockSize int) []byte {
 	return append(cipherText, padText...)
 }
 
-func pkcs5UnPadding(origData []byte) []byte {
-	length := len(origData)
-	unpadding := int(origData[length-1])
-	return origData[:(length - unpadding)]
-}
-
-// using algorithm:
-//   alg( md5(hid+HexString(cipherKey)) + nanoTs , cipherKey)
 func getAgentAuthKey(alg uint32, hid string, cipherKey []byte, nanoTs uint64) []byte {
 	inner := fmt.Sprintf("%s%s", hid, hex.EncodeToString(cipherKey))
 	digest := md5.Sum([]byte(inner))
 	text := fmt.Sprintf("%s%d", hex.EncodeToString(digest[:]), nanoTs)
 
-	if alg == AES { //CBC
-		block, err := aes.NewCipher(cipherKey)
-		if err != nil {
-			log.Errorln("New cipher failed", err)
-			return nil
-		}
-
-		blockSize := block.BlockSize()                                    // 获取秘钥块的长度
-		padded := pkcs5Padding([]byte(text), blockSize)                   // 补全码
-		blockMode := cipher.NewCBCEncrypter(block, cipherKey[:blockSize]) // 加密模式
-		encrypted := make([]byte, len(padded))                            // 创建数组
-		blockMode.CryptBlocks(encrypted, padded)                          // 加密
-		return encrypted
-	}
-
-	log.Errorln("algorithm not supported yet")
-	return nil
+	return encryptAuth(alg, cipherKey, text)
 }
 
-// using algorithm:
-//  alg(md5(id+hid+HexString(cipherKey)) + timestamp + expire)
 func getServerAuthKey(alg uint32, id, hid string, cipherKey []byte, clientTs, expire uint64) []byte {
 	inner := fmt.Sprintf("%s%s%s", id, hid, hex.EncodeToString(cipherKey))
 	digest := md5.Sum([]byte(inner))
 	text := fmt.Sprintf("%s%d%d", hex.EncodeToString(digest[:]), clientTs, expire)
 
-	if alg == AES { //CBC
-		block, err := aes.NewCipher(cipherKey)
-		if err != nil {
-			log.Errorln("New cipher failed", err)
-			return nil
-		}
+	return encryptAuth(alg, cipherKey, text)
+}
 
-		blockSize := block.BlockSize()                                    // 获取秘钥块的长度
-		padded := pkcs5Padding([]byte(text), blockSize)                   // 补全码
-		blockMode := cipher.NewCBCEncrypter(block, cipherKey[:blockSize]) // 加密模式
-		encrypted := make([]byte, len(padded))                            // 创建数组
-		blockMode.CryptBlocks(encrypted, padded)                          // 加密
-		return encrypted
+// Both S1 peers use the same wire encoding with different identity and time fields.
+func encryptAuth(alg uint32, key []byte, text string) []byte {
+	if alg != AES {
+		nodeLog.WithField("algorithm", alg).Error("unsupported authentication algorithm")
+		return nil
 	}
-
-	log.Errorln("algorithm not supported yet")
-	return nil
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		nodeLog.WithError(err).Error("authentication cipher creation failed")
+		return nil
+	}
+	size := block.BlockSize()
+	padded := pkcs5Padding([]byte(text), size)
+	cipher.NewCBCEncrypter(block, key[:size]).CryptBlocks(padded, padded)
+	return padded
 }
 
 func getCipherKey(alg uint32) []byte {

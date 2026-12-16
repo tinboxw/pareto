@@ -1,15 +1,18 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
-	"github.com/stretchr/testify/assert"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLoadJsonConfig(t *testing.T) {
-	file := "test.json"
+	file := filepath.Join(t.TempDir(), "test.json")
 	type testConf struct {
 		Field1 string  `json:"field1,omitempty"`
 		Field2 int     `json:"field2,omitempty"`
@@ -17,31 +20,31 @@ func TestLoadJsonConfig(t *testing.T) {
 		Field4 int64   `json:"field4,omitempty"`
 	}
 
-	// gen config
 	src := testConf{
 		Field1: "field1:string",
 		Field2: 2,
 		Field3: 3.1,
 		Field4: 4,
 	}
-	data, err := json.Marshal(&src)
-	assert.Nil(t, err)
-
-	var dst bytes.Buffer
-	_ = json.Indent(&dst, data, "", "")
-	t.Log(dst.String())
-	err = os.WriteFile(file, dst.Bytes(), 666)
-	assert.Nil(t, err)
+	data, err := json.MarshalIndent(&src, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, data, 0600))
 
 	var tc testConf
-	err = LoadJsonConfig(file, &tc)
-	assert.Nil(t, err)
+	require.NoError(t, LoadJsonConfig(file, &tc))
+	assert.Equal(t, src, tc)
+}
 
-	assert.Equal(t, src.Field1, tc.Field1)
-	assert.Equal(t, src.Field2, tc.Field2)
-	assert.Equal(t, src.Field3, tc.Field3)
-	assert.Equal(t, src.Field4, tc.Field4)
-
-	err = os.Remove(file)
-	assert.Nil(t, err)
+func TestFileReloadRetriesRejectedChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "value.json")
+	require.NoError(t, os.WriteFile(path, []byte("1"), 0600))
+	f := NewFile[int]()
+	_, err := f.Init(path, JSON)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("2"), 0600))
+	f.reload(func(*int) error { return errors.New("rejected") })
+	require.Equal(t, 1, f.Content)
+	f.reload(func(*int) error { return nil })
+	require.Equal(t, 2, f.Content)
+	f.reload(func(*int) error { t.Fatal("identical value was applied twice"); return nil })
 }

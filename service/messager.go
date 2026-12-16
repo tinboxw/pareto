@@ -1,42 +1,34 @@
 package service
 
 import (
-	log "github.com/sirupsen/logrus"
+	"time"
+
 	"github.com/zourva/pareto/endec/jsonrpc2"
 	"github.com/zourva/pareto/ipc"
-	"time"
 )
 
+// IngressPusher forwards an incoming payload to a bound endpoint.
 type IngressPusher = func(data []byte) ([]byte, error)
 
+// RelayHandler processes a relayed request.
 type RelayHandler = func(data []byte) ([]byte, error)
 
-// Messaging defines RR and PS messaging patterns.
-//
-//	API Layer: RPC Caller/Callee functions
-//	Specification Layer: Naming & Identification
-//	Encapsulation Layer: Wire Protocol Message Serializer/Deserializer
-//	Transportation Layer: Uni-cast Protocol
+// Messaging combines events, request/reply calls and relay bindings.
 type Messaging interface {
-	// Listen and Notify defines PS-mode messaging methods.
 	Listen(topic string, fn ipc.Handler) error
 	Notify(topic string, data []byte) error
 
-	// ExposeMethod and CallMethod defines RR-mode messaging methods.
 	ExposeMethod(name string, fn ipc.CalleeHandler) error
 	CallMethod(name string, data []byte, to time.Duration) ([]byte, error)
 
-	// ForwardTo returns a pusher used to push messages,
-	// which will be forwarded to the target anchor to this service.
+	// ForwardTo binds a request target and timeout.
 	ForwardTo(target string, to time.Duration) IngressPusher
 	// BindRelay exposes a relay anchor, on which all messages received
 	// will be relayed out to somewhere determined by the handler.
 	BindRelay(relay string, handler RelayHandler) error
 
-	// RpcClient returns the built-in rpc client
 	RpcClient() *jsonrpc2.Client
 
-	// RpcServer returns the built-in rpc server
 	RpcServer() *jsonrpc2.Server
 }
 
@@ -46,6 +38,7 @@ type JsonRpcBinder struct {
 	service Service
 }
 
+// Bind exposes one RPC method per channel.
 func (b *JsonRpcBinder) Bind(channels map[string]jsonrpc2.Dispatcher) error {
 	for name, handler := range channels {
 		if err := b.service.ExposeMethod(name, handler); err != nil {
@@ -56,9 +49,10 @@ func (b *JsonRpcBinder) Bind(channels map[string]jsonrpc2.Dispatcher) error {
 	return nil
 }
 
+// NewJsonRpcBinder binds server channels to service methods.
 func NewJsonRpcBinder(service Service) *JsonRpcBinder {
 	if service == nil {
-		log.Fatalln("service must not be nil")
+		serviceLog.Fatal("RPC binder requires a service")
 	}
 
 	return &JsonRpcBinder{
@@ -72,13 +66,15 @@ type JsonRpcInvoker struct {
 	service Service
 }
 
+// Call sends the encoded request with the supplied timeout.
 func (i *JsonRpcInvoker) Call(channel string, data []byte, to time.Duration) ([]byte, error) {
 	return i.service.CallMethod(channel, data, to)
 }
 
+// NewJsonRpcInvoker routes client calls through the service.
 func NewJsonRpcInvoker(service Service) *JsonRpcInvoker {
 	if service == nil {
-		log.Fatalln("service must not be nil")
+		serviceLog.Fatal("RPC invoker requires a service")
 	}
 
 	return &JsonRpcInvoker{service: service}

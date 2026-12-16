@@ -1,59 +1,54 @@
 package config
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	log "github.com/sirupsen/logrus"
-	"github.com/zourva/pareto/box"
 	"os"
 	"reflect"
 	"time"
+
+	"github.com/sirupsen/logrus"
+	"github.com/zourva/pareto/box"
 )
 
-// LoadJsonConfig loads config object of a JSON file
-// and deserialize to the given object.
-// Return nil or any error if happened during loading and unmarshal.
+// LoadJsonConfig reads file and decodes its JSON into obj.
 func LoadJsonConfig(file string, obj any) error {
 	ok, err := box.PathExists(file)
 	if err != nil {
-		log.Errorf("config file(%s) not available:%v", file, err)
 		return err
 	}
 
 	if !ok {
-		log.Errorf("config file(%s) not exist", file)
+		configLog.WithField("path", file).Error("configuration file not found")
 		return os.ErrNotExist
 	}
 
 	buf, err := os.ReadFile(file)
 	if err != nil {
-		log.Errorln("load config file failed:", err)
+		configLog.WithField("path", file).WithError(err).Error("configuration read failed")
 		return err
 	}
 
 	err = json.Unmarshal(buf, obj)
 	if err != nil {
-		log.Errorln("unmarshal config file failed:", err)
+		configLog.WithField("path", file).WithError(err).Error("configuration decode failed")
 		return err
 	}
-
-	var dst bytes.Buffer
-	_ = json.Compact(&dst, buf)
-
-	log.Traceln("json config loaded: ", dst.String())
 
 	return nil
 }
 
+// Kind identifies the format of a watched file.
 type Kind int
 
+// File kinds. The typed loader currently accepts JSON only.
 const (
 	JSON Kind = iota
 	YAML
 )
 
+// String returns the format name.
 func (k Kind) String() string {
 	switch k {
 	case JSON:
@@ -64,6 +59,7 @@ func (k Kind) String() string {
 	return "unknown"
 }
 
+// File holds the last accepted contents of a watched file.
 type File[T any] struct {
 	FileName   string
 	FileKind   Kind
@@ -71,20 +67,20 @@ type File[T any] struct {
 	Content    T
 }
 
+// NewFile creates an uninitialized file watcher.
 func NewFile[T any]() *File[T] {
 	return &File[T]{}
 }
 
+// Init loads file and returns a pointer to its current contents.
 func (f *File[T]) Init(file string, kind Kind) (*T, error) {
 	modify, err := f.modifyTime(file)
 	if err != nil {
-		log.Errorf("get file(%s) failed, err:%v", file, err)
 		return nil, err
 	}
 
 	err = f.load(file, kind, &f.Content)
 	if err != nil {
-		log.Errorf("load file(%s) failed, err:%v", file, err)
 		return nil, err
 	}
 
@@ -92,25 +88,24 @@ func (f *File[T]) Init(file string, kind Kind) (*T, error) {
 	f.FileKind = kind
 	f.ModifyTime = modify
 
-	log.Infof("read file(%s,%s) successfully", file, kind)
+	configLog.WithFields(logrus.Fields{"path": file, "format": kind}).Info("configuration loaded")
 	return &f.Content, nil
 }
 
+// Listen polls until ctx is canceled. Rejected changes are retried on subsequent ticks.
 func (f *File[T]) Listen(ctx context.Context, duration time.Duration, changed func(content *T) error) {
 	ticker := time.NewTicker(duration)
+	defer ticker.Stop()
 
-	log.Infof("listening file ...")
+	watch := configLog.WithField("path", f.FileName)
+	watch.WithField("interval", duration).Info("configuration watch started")
 	for {
 		select {
 		case <-ctx.Done():
-			log.Infof("stop listening, because received context done")
+			watch.Info("configuration watch stopped")
 			return
 		case <-ticker.C:
-			err := f.checker(f.FileName, f.FileKind, changed)
-			if nil != err {
-				log.Infof("stop listening, because check file failed, err:%v", err)
-				return
-			}
+			f.reload(changed)
 		}
 	}
 }
@@ -120,7 +115,9 @@ func (f *File[T]) load(file string, kind Kind, content *T) error {
 	case JSON:
 		return LoadJsonConfig(file, content)
 	case YAML:
-		return fmt.Errorf("not supported yaml file")
+		err := fmt.Errorf("not supported yaml file")
+		configLog.WithField("path", file).WithError(err).Error("unsupported configuration format")
+		return err
 	}
 
 	return nil
@@ -129,41 +126,39 @@ func (f *File[T]) load(file string, kind Kind, content *T) error {
 func (f *File[T]) modifyTime(file string) (time.Time, error) {
 	info, err := os.Stat(file)
 	if err != nil {
-		log.Errorf("stat file(%s) failed,err:%v", file, err)
+		configLog.WithField("path", file).WithError(err).Error("configuration stat failed")
 		return time.Time{}, err
 	}
 
 	return info.ModTime(), nil
 }
 
-func (f *File[T]) checker(file string, kind Kind, changed func(content *T) error) error {
+func (f *File[T]) reload(changed func(content *T) error) {
+	file, kind := f.FileName, f.FileKind
 	modify, err := f.modifyTime(file)
 	if err != nil {
-		log.Errorf("get file(%s) failed, err:%v", file, err)
-		return nil
+		return
 	}
 
 	var content T
 	err = f.load(file, kind, &content)
 	if err != nil {
-		log.Errorf("load file(%s) failed, err:%v", file, err)
-		return nil
+		return
 	}
 
 	if reflect.DeepEqual(f.Content, content) {
-		return nil
+		return
 	}
 
-	log.Infof("file(%s) was changed(%v), trigger update...", file, modify.Format(time.RFC3339))
+	change := configLog.WithFields(logrus.Fields{"path": file, "modified_at": modify.Format(time.RFC3339Nano)})
+	change.Info("configuration change detected")
 
-	err = changed(&content)
-	if nil != err {
-		log.Errorf("call user function failed, %s", err)
-		return nil
+	if err := changed(&content); err != nil {
+		change.WithError(err).Warn("configuration update rejected")
+		return
 	}
 
 	f.Content = content
 	f.ModifyTime = modify
-	log.Infof("file(%s) was changed(%v), trigger update successfully", file, modify.Format(time.RFC3339))
-	return nil
+	change.Info("configuration update applied")
 }

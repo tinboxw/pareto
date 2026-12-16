@@ -13,10 +13,7 @@ func CPUID() string {
 		return ""
 	}
 
-	str := string(out)
-
-	//匹配一个或多个空白符的正则表达式
-	reg := regexp.MustCompile("\\s+")
-	str = reg.ReplaceAllString(str, "")
-	return str[11:]
+	return whitespace.ReplaceAllString(string(out), "")[len("ProcessorID"):]
 }
+
+var whitespace = regexp.MustCompile(`\s+`)

@@ -1,121 +1,71 @@
 package service
 
-import (
-	log "github.com/sirupsen/logrus"
-	"sync"
-)
+import "sync"
 
-// Monitor monitors status of services
-// and that of some infrastructure, and
-// report alerts if required.
-type Monitor struct {
-	registry *RegistryManager
-}
+// Monitor reads snapshots from an embedded registry.
+type Monitor struct{ registry *RegistryManager }
 
-// GetStatus returns status of the given service and nil
-// if the service of the given name does not exist.
-func (m *Monitor) GetStatus(name string) *Status {
-	reg := m.registry.get(name)
-	if reg == nil {
-		return nil
-	}
+// GetStatus returns a private snapshot or nil for an unknown service.
+func (m *Monitor) GetStatus(name string) *Status { return m.registry.get(name) }
 
-	return &Status{
-		Name:   reg.name,
-		Domain: reg.domain,
-		State:  reg.state,
-		Time:   reg.updateTime,
-		Ready:  reg.ready,
-	}
-}
+// GetStatusList returns snapshots of all registered services.
+func (m *Monitor) GetStatusList() StatusList { return m.registry.list(nil) }
 
-// GetStatusList returns full list of status of managed services.
-func (m *Monitor) GetStatusList() StatusList {
-	var list StatusList
-	all := m.registry.all()
-	for _, reg := range all {
-		list.Services = append(list.Services, &Status{
-			Name:   reg.name,
-			Domain: reg.domain,
-			State:  reg.state,
-			Time:   reg.updateTime,
-			Ready:  reg.ready,
-		})
-
-	}
-
-	return list
-}
-
-// GetNotServicing returns names of services from the given names
-// that are not ready yet.
+// GetNotServicing lists missing or non-serving names in input order.
 func (m *Monitor) GetNotServicing(filtered []string) []string {
 	var result []string
 	for _, name := range filtered {
-		s := m.registry.get(name)
-		if s == nil || s.state != Servicing {
+		if s := m.GetStatus(name); s == nil || s.State != Servicing {
 			result = append(result, name)
 		}
 	}
-
 	return result
 }
 
 var monLock sync.Mutex
 var monitor *Monitor
 
-// NewMonitor creates an instance of Monitor.
-// Monitor itself is not a service, however,
-// it needs to inquiry service registry to
-// get service status, so it creates a service registry
-// internally to manage all services registered.
-func NewMonitor(registry string) *Monitor {
-	manager := NewRegistryManager(registry)
+// NewMonitor creates a monitor without starting its registry.
+func NewMonitor(address string) *Monitor {
+	manager := NewRegistryManager(address)
 	if manager == nil {
 		return nil
 	}
-
-	s := &Monitor{
-		registry: manager,
-	}
-
-	return s
+	return &Monitor{registry: manager}
 }
 
+// GetMonitor returns the active process-wide monitor, if any.
 func GetMonitor() *Monitor {
+	monLock.Lock()
+	defer monLock.Unlock()
 	return monitor
 }
 
-// EnableMonitor enables service monitor by creating
-// and attaching a service registry manager to the
-// given service registry address.
-func EnableMonitor(registry string) *Monitor {
+// EnableMonitor starts one shared registry. A different active address or failed startup returns nil.
+func EnableMonitor(address string) *Monitor {
 	monLock.Lock()
 	defer monLock.Unlock()
-
-	if monitor == nil {
-		monitor = NewMonitor(registry)
-		if monitor == nil {
-			log.Fatalln("enable monitor failed")
+	if monitor != nil {
+		if monitor.registry.registry != address {
+			registryLog.Warn("monitor already running at a different address")
+			return nil
 		}
+		return monitor
 	}
-
-	Start(monitor.registry)
-
-	return monitor
+	m := NewMonitor(address)
+	if m == nil || !Start(m.registry) {
+		return nil
+	}
+	monitor = m
+	return m
 }
 
-// DisableMonitor disables the service monitor
-// if it is enabled already.
+// DisableMonitor stops the shared registry, if running.
 func DisableMonitor() {
-	if monitor == nil {
-		return
-	}
-
 	monLock.Lock()
 	defer monLock.Unlock()
-
-	Stop(monitor.registry)
-
-	monitor = nil
+	if monitor != nil {
+		Stop(monitor.registry)
+		monitor = nil
+	}
 }

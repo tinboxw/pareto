@@ -1,457 +1,362 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
-	log "github.com/sirupsen/logrus"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/sirupsen/logrus"
 	"github.com/zourva/pareto/box"
 	"github.com/zourva/pareto/endec/jsonrpc2"
 	"github.com/zourva/pareto/ipc"
-	"time"
 )
 
-// Service abstracts the service clients.
-// A service comprises a messager, a registerer and hooks.
-// A service has the lifecycle of:
-//
-//	lifecycle:  offline -> starting -> servicing -> stopping -> stopped
-//	liveness:   dead    -> starting ->   alive   -> stopping -> dead
-//	readiness:  false   ->  false   -> true/false-> false    -> false
+var serviceLog = logrus.WithField("component", "service")
+
+// Service separates framework-managed lifecycle state from application readiness.
 type Service interface {
 	Messaging
-
-	// Name returns the name of the service.
 	Name() string
-
-	//Messager returns internal messager instance.
 	Messager() *ipc.Messager
-
-	//Registrar returns the delegator associated with this service.
 	Registrar() Registrar
-
-	// Status returns the liveness and readiness states
-	// this service exposed.
-	//
-	// Registrar will periodically call this method,
-	// based on the value of StatusConf.Interval, to get
-	// the status object and report it to the registry.
-	//
-	// The content exported and its format are
-	// implementation-specific and should be carefully
-	// designed by service provider and consumer.
 	Status() *Status
 	StatusConf() *StatusConf
 	MarshalStatus() []byte
-
-	// SetState changes liveness state of
-	// this service manually. Use it carefully
-	// since liveness may cause cascade failures.
-	SetState(state State)
-
-	// State returns liveness of this service.
+	SetState(State)
 	State() State
-
-	// SetReady changes readiness state of
-	// this service.
-	SetReady(ready bool)
-
-	// Ready returns readiness of this service.
+	SetReady(bool)
 	Ready() bool
-
-	// Startup should be called by user after a service is created
-	// to enable built-in functions such as status export.
-	//
-	// This method is expected to be overwritten.
 	Startup() bool
-
-	// Shutdown should be called before a service is destroyed
-	// to disable built-in functions.
-	//
-	// This method is expected to be overwritten.
 	Shutdown()
-
-	//AfterRegistered is called when the service finish registration.
-	AfterRegistered()
-
-	//BeforeStarting is called before the service instance is started.
+	AfterRegistered() error
 	BeforeStarting()
-
-	//AfterStarting is called when the service finish initialization.
 	AfterStarting()
-
-	//CheckRecovery is called AfterStarting and Before Servicing.
-	CheckRecovery(list *StatusList)
-
-	//BeforeStopping is called when the service is about to stop.
+	CheckRecovery(*StatusList)
 	BeforeStopping()
-
-	//AfterStopping is called when the service finish shutdown.
 	AfterStopping()
+	CloseMessaging()
 }
 
-// MetaService implements the Service interface and
-// provides a bunch of methods for inheritance.
+// MetaService provides messaging and default lifecycle hooks for embedded services.
 type MetaService struct {
-	name        string //name of this service
-	registry    string //registry this service registered to
-	enableTrace bool   //enable trace of service messaging
-
-	conf   *StatusConf //status report config
-	status *Status     //status snapshot
-
-	invoker  *jsonrpc2.Client  //JSON rpc caller
-	exposer  *jsonrpc2.Server  //JSON rpc callee
-	messager *ipc.Messager     //raw messager bound to
-	handler  ipc.CalleeHandler //private RR channel handler
-
-	registrar Registrar //registry client
-
-	watched []string //watched service list, not thread-safe
-	//locker  sync.Locker
+	name, registry string
+	enableTrace    bool
+	conf           *StatusConf
+	mu             sync.RWMutex
+	status         Status
+	invoker        *jsonrpc2.Client
+	exposer        *jsonrpc2.Server
+	messager       *ipc.Messager
+	owned          bool
+	run            lifecycle
+	bindMu         sync.Mutex
+	closed         bool
+	bindings       []ipc.Unsubscribe
+	handler        ipc.CalleeHandler
+	registrar      Registrar
 }
 
+// Name returns the registered name.
 func (s *MetaService) Name() string {
 	return s.name
 }
 
+// Messager returns the event and RPC endpoint.
 func (s *MetaService) Messager() *ipc.Messager {
 	return s.messager
 }
 
+// Registrar returns the registration provider.
 func (s *MetaService) Registrar() Registrar {
 	return s.registrar
 }
 
+// RpcClient returns the JSON-RPC client.
 func (s *MetaService) RpcClient() *jsonrpc2.Client {
 	return s.invoker
 }
 
+// RpcServer returns the JSON-RPC server.
 func (s *MetaService) RpcServer() *jsonrpc2.Server {
 	return s.exposer
 }
 
+// Status returns a snapshot with independent JSON metrics.
 func (s *MetaService) Status() *Status {
-	return s.status
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.status.snapshot()
 }
 
+// StatusConf returns a copy of the heartbeat settings.
 func (s *MetaService) StatusConf() *StatusConf {
-	return s.conf
+	conf := *s.conf
+	return &conf
 }
 
-func (s *MetaService) Startup() bool {
-	return true
-}
-
-// SetState changes liveness state of
-// this service manually. Use it carefully
-// since liveness may cause cascade failures.
+// SetState updates lifecycle state and clears readiness on shutdown or loss of contact.
 func (s *MetaService) SetState(state State) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.status.State = state
+	if state == Stopping || state == Stopped || state == Offline {
+		s.status.Ready = false
+	}
 }
 
-// State returns liveness of this service.
+// State returns the current lifecycle state.
 func (s *MetaService) State() State {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.status.State
 }
 
-func (s *MetaService) SetReady(r bool) {
-	s.status.Ready = r
+// SetReady updates readiness unless the service is stopping or stopped.
+func (s *MetaService) SetReady(ready bool) {
+	s.mu.Lock()
+	state := s.status.State
+	ready = ready && state != Stopping && state != Stopped
+	changed := s.status.Ready != ready
+	s.status.Ready = ready
+	s.mu.Unlock()
+
+	// Startup publishes readiness together with the transition to Servicing.
+	if changed && state == Servicing {
+		s.registrar.ReportStatus()
+	}
 }
 
-// Ready returns readiness of this service.
+// Ready reports application readiness.
 func (s *MetaService) Ready() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.status.Ready
 }
 
-func (s *MetaService) Shutdown() {
+// SetMetrics validates and copies JSON metrics so callers may reuse their input.
+func (s *MetaService) SetMetrics(value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	var metrics any
+	if err = decodeNumbers(raw, &metrics); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status.Metrics = metrics
+	return nil
 }
 
-func (s *MetaService) AfterRegistered() {
-	if s.handler != nil {
-		err := s.ExposeMethod(EndpointServiceRRHandlePrefix+s.Name(), s.handler)
-		if err != nil {
-			log.Fatalf("expose service handle to registry failed: %v", err)
+// MarshalStatus timestamps and encodes the current status.
+func (s *MetaService) MarshalStatus() []byte {
+	s.mu.Lock()
+	s.status.Time = box.TimeNowMs()
+	status := s.status
+	s.mu.Unlock()
+	// A startup hook may mark itself ready before the remaining hooks succeed.
+	status.Ready = status.Ready && status.State == Servicing
+	data, err := json.Marshal(status)
+	if err != nil {
+		serviceLog.WithField("service", s.name).WithError(err).Error("status encoding failed")
+	}
+	return data
+}
+
+// AfterRegistered binds the optional private request handler.
+func (s *MetaService) AfterRegistered() error {
+	if s.handler == nil {
+		return nil
+	}
+	return s.ExposeMethod(EndpointServiceRRHandlePrefix+s.Name(), s.handler)
+}
+
+// Startup succeeds by default. Embedded services may override this hook.
+func (s *MetaService) Startup() bool { return true }
+
+// Shutdown is called between the two stop hooks.
+func (s *MetaService) Shutdown() {}
+
+// BeforeStarting runs immediately before Startup.
+func (s *MetaService) BeforeStarting() {}
+
+// AfterStarting runs after a successful Startup.
+func (s *MetaService) AfterStarting() {}
+
+// CheckRecovery receives the registry snapshot collected during registration.
+func (s *MetaService) CheckRecovery(*StatusList) {}
+
+// BeforeStopping runs after readiness is cleared.
+func (s *MetaService) BeforeStopping() {}
+
+// AfterStopping runs before the final status report.
+func (s *MetaService) AfterStopping() {}
+
+// CloseMessaging removes this service's bindings and releases only owned connections.
+func (s *MetaService) CloseMessaging() {
+	s.bindMu.Lock()
+	if s.closed {
+		s.bindMu.Unlock()
+		return
+	}
+	s.closed = true
+	bindings := s.bindings
+	s.bindings = nil
+	s.bindMu.Unlock()
+
+	for _, cancel := range bindings {
+		if err := cancel(); err != nil {
+			serviceLog.WithField("service", s.name).WithError(err).Warn("binding removal failed")
 		}
 	}
-
-	log.Debugln("finish registering service", s.Name())
+	if s.owned {
+		s.messager.Close()
+	}
 }
 
-func (s *MetaService) BeforeStarting() {
-	log.Debugln("ready to initialize service", s.Name())
-}
-
-func (s *MetaService) AfterStarting() {
-	log.Debugln("finish initializing service", s.Name())
-}
-
-func (s *MetaService) CheckRecovery(list *StatusList) {
-	//override expected if necessary
-	log.Debugln("finish recovery checking for", s.Name())
-}
-
-func (s *MetaService) BeforeStopping() {
-	log.Debugln("ready to shutdown service", s.Name())
-}
-
-func (s *MetaService) AfterStopping() {
-	log.Debugln("finish shutdown service", s.Name())
-}
-
-func (s *MetaService) MarshalStatus() []byte {
-	s.status.Time = box.TimeNowMs()
-	//s.status.Conf = s.conf
-	buf, err := json.Marshal(s.status)
+// Serialize registration with shutdown so no binding can escape cleanup.
+func (s *MetaService) bind(register func() (ipc.Unsubscribe, error)) error {
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if s.closed {
+		return errors.New("service messaging closed")
+	}
+	cancel, err := register()
 	if err != nil {
-		return []byte("")
+		return err
 	}
-
-	return buf
+	s.bindings = append(s.bindings, cancel)
+	return nil
 }
 
-//
-//func (s *MetaService) BeforeDestroyed() {
-//	log.Infoln("about to destroy service", s.Name())
-//}
-
-// Listen binds a handler to a subscribed topic.
-// Old handler will be replaced if already bounded.
+// Listen subscribes to a topic until this service closes its messaging.
 func (s *MetaService) Listen(topic string, fn ipc.Handler) error {
-	log.Infof("%s subscribe to %s", s.Name(), topic)
-	return s.Messager().Subscribe(topic, fn)
+	err := s.bind(func() (ipc.Unsubscribe, error) { return s.messager.Subscribe(topic, fn) })
+	if err == nil && logrus.IsLevelEnabled(logrus.DebugLevel) {
+		serviceLog.WithFields(logrus.Fields{"service": s.name, "topic": topic}).Debug("subscription established")
+	}
+	return err
 }
 
-// Notify broadcasts a notice message to all subscribers and assumes no replies.
+// Notify publishes data on topic.
 func (s *MetaService) Notify(topic string, data []byte) error {
-	if s.enableTrace {
-		log.Tracef("%s publish to %s", s.Name(), topic)
+	if s.enableTrace && logrus.IsLevelEnabled(logrus.TraceLevel) {
+		serviceLog.WithFields(logrus.Fields{"service": s.name, "topic": topic}).Trace("publishing message")
 	}
-
-	return s.Messager().Publish(topic, data)
+	return s.messager.Publish(topic, data)
 }
 
-// ExposeMethod registers a server-side method, identified by name, with the given handler.
+// ExposeMethod registers a request handler.
 func (s *MetaService) ExposeMethod(name string, fn ipc.CalleeHandler) error {
-	log.Infof("%s expose method at %s", s.Name(), name)
-	return s.Messager().ExposeV2(name, fn)
-}
-
-// CallMethod calls a remote method identified by id.
-func (s *MetaService) CallMethod(name string, data []byte, to time.Duration) ([]byte, error) {
-	log.Tracef("%s invoke rpc %s", s.Name(), name)
-	return s.Messager().CallV2(name, data, to)
-}
-
-// ForwardTo returns a pusher used to push messages,
-// which will be forwarded to the target anchor to this service.
-func (s *MetaService) ForwardTo(target string, to time.Duration) IngressPusher {
-	return func(data []byte) ([]byte, error) {
-		return s.CallMethod(target, data, to)
+	err := s.bind(func() (ipc.Unsubscribe, error) { return s.messager.Bind(name, fn) })
+	if err == nil && logrus.IsLevelEnabled(logrus.DebugLevel) {
+		serviceLog.WithFields(logrus.Fields{"service": s.name, "method": name}).Debug("RPC method registered")
 	}
+	return err
 }
 
-// BindRelay exposes a relay anchor, on which all messages received
-// will be relayed out to somewhere determined by the handler.
+// CallMethod invokes a method with the supplied timeout.
+func (s *MetaService) CallMethod(name string, data []byte, to time.Duration) ([]byte, error) {
+	if logrus.IsLevelEnabled(logrus.TraceLevel) {
+		serviceLog.WithFields(logrus.Fields{"service": s.name, "method": name}).Trace("calling RPC method")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), to)
+	defer cancel()
+	return s.messager.Call(ctx, name, data)
+}
+
+// ForwardTo returns a forwarding function bound to target.
+func (s *MetaService) ForwardTo(target string, to time.Duration) IngressPusher {
+	return func(data []byte) ([]byte, error) { return s.CallMethod(target, data, to) }
+}
+
+// BindRelay registers the handler under the relay name.
 func (s *MetaService) BindRelay(anchor string, handler RelayHandler) error {
 	return s.ExposeMethod(anchor, handler)
 }
 
-// Watch registers an observation for a given service.
-// The watch function will be invoked when registry detect any
-// service state change. If whitelist is provided, watch is invoked iff
-// state of services in the list changed.
-func (s *MetaService) Watch(watch func(status *Status), whitelist ...string) error {
-	//if len(spec.Watched) == 0 {
-	//	return errors.New("target service name must not be empty")
-	//}
-
-	//if len(spec.Channel) == 0 {
-	//	log.Tracef("no notify channel provided, ignored")
-	//	return nil
-	//}
-
-	//spec.Watcher = s.name
-	//
-	//if len(spec.TargetStates) == 0 {
-	//	spec.TargetStates = append(spec.TargetStates, defaultWatchedStates...)
-	//}
-
-	//buf, err := json.Marshal(spec)
-	//if err != nil {
-	//	log.Errorf("watch service %s failed", err)
-	//	return err
-	//}
-
-	//_, err = s.CallMethod(EndpointServiceNotice, buf, time.Second)
-	//if err != nil {
-	//	log.Errorf("watch service %s failed", err)
-	//	return err
-	//}
-
-	if len(whitelist) != 0 {
-		//s.locker.Lock()
-		//defer s.locker.Unlock()
-		s.watched = whitelist
+// Watch forwards matching registry notifications using a copy of the whitelist.
+func (s *MetaService) Watch(watch func(*Status), whitelist ...string) error {
+	if watch == nil {
+		return errors.New("missing status watcher")
 	}
-
-	err := s.Listen(EndpointServiceNotice, func(data []byte) {
-		if len(whitelist) == 0 {
+	names := slices.Clone(whitelist)
+	return s.Listen(EndpointServiceNotice, func(data []byte) {
+		var status Status
+		if err := json.Unmarshal(data, &status); err != nil {
+			serviceLog.WithField("service", s.name).WithError(err).Warn("invalid service notice")
 			return
 		}
-
-		status := &Status{}
-		if err := json.Unmarshal(data, status); err != nil {
-			log.Errorf("service %s: json unmarshal failed: %v", s.name, err)
-			return
-		}
-
-		if s.serviceWatched(status.Name) {
-			watch(status)
+		if slices.Contains(names, status.Name) {
+			watch(&status)
 		}
 	})
-
-	return err
 }
 
-func (s *MetaService) serviceWatched(name string) bool {
-	for _, w := range s.watched {
-		if w == name {
-			return true
-		}
+// New constructs a service using the supplied descriptor and options.
+func New(desc *Descriptor, opts ...Option) Service {
+	s := NewMetaService(desc, opts...)
+	if s == nil {
+		return nil
 	}
-
-	return false
+	return s
 }
 
-func (s *MetaService) initialize() bool {
-	if s.messager == nil { // create a default messager
-		busName := fmt.Sprintf("%s-bus", s.name)
-		rpcName := fmt.Sprintf("%s-rpc", s.name)
-		messager, err := ipc.NewMessager(&ipc.MessagerConf{
-			BusConf: &ipc.BusConf{Name: busName, Type: ipc.InterProcBus, Broker: s.registry},
-			RpcConf: &ipc.RPCConf{Name: rpcName, Type: ipc.InterProcRpc, Broker: s.registry},
-		})
-		if messager == nil || err != nil {
-			log.Errorln("create messager failed", err)
-			return false
-		}
-
-		s.messager = messager
+// NewMetaService initializes messaging and status without starting the service.
+func NewMetaService(desc *Descriptor, opts ...Option) *MetaService {
+	if desc == nil || desc.Name == "" || desc.Registry == "" {
+		serviceLog.Error("service name and registry are required")
+		return nil
 	}
-
-	if s.registrar == nil { // create default registrar
-		reg := NewRegistrar(s)
-		if reg == nil {
-			log.Errorln("create registrar failed")
-			return false
-		}
-
-		s.registrar = reg
+	s := &MetaService{
+		name:     desc.Name,
+		registry: desc.Registry,
+		status:   Status{Name: desc.Name, Domain: desc.Domain, Time: box.TimeNowMs()},
 	}
-
+	for _, opt := range opts {
+		opt(s)
+	}
+	conf := StatusConf{Interval: StatusReportInterval}
+	if s.conf != nil {
+		conf = *s.conf
+	}
+	if conf.Threshold == 0 {
+		conf.Threshold = StatusLostThreshold
+	}
+	s.conf = &conf
+	s.status.CheckInterval, s.status.AllowFailures = conf.Interval, conf.Threshold
+	if s.messager == nil && !s.connect() {
+		return nil
+	}
+	if s.registrar == nil {
+		if s.messager.Bus == nil || (s.name != Registry && s.messager.RPC == nil) {
+			serviceLog.WithField("service", s.name).Error("missing messaging transport for registration")
+			return nil
+		}
+		s.registrar = NewRegistrar(s)
+	}
+	if s.handler != nil && s.messager.RPC == nil {
+		serviceLog.WithField("service", s.name).Error("private handler requires RPC")
+		return nil
+	}
 	s.invoker = jsonrpc2.NewClient(NewJsonRpcInvoker(s))
 	s.exposer = jsonrpc2.NewServer(jsonrpc2.NewRouter(NewJsonRpcBinder(s)))
-
-	if s.conf == nil {
-		s.conf = getDefaultStatusConf()
-	}
-
-	return true
-}
-
-// Start starts the given service in the following sequence:
-//  1. registers the service to manager.
-//  2. invokes the user callback service.Start and related hooks.
-//  3. starts the status exporter of Registrar.
-func Start(s Service) bool {
-	s.SetState(Offline)
-
-	if !s.Registrar().Register() {
-		log.Errorf("register service %s failed", s.Name())
-		return false
-	}
-
-	s.AfterRegistered()
-
-	s.SetState(Starting)
-
-	s.BeforeStarting()
-	if !s.Startup() {
-		return false
-	}
-	s.AfterStarting()
-
-	s.CheckRecovery(s.Registrar().StatusList())
-
-	s.SetState(Servicing)
-
-	return true
-}
-
-// Stop stops the given service in the following sequence:
-//  1. stops the status exporter of Registrar.
-//  2. invokes the user callback service.Stop and related hooks.
-//  3. unregisters the service from manager.
-func Stop(s Service) {
-	s.SetState(Stopping)
-
-	s.BeforeStopping()
-	s.Shutdown()
-	s.AfterStopping()
-
-	s.SetState(Stopped)
-
-	s.Registrar().DisableStatusExport()
-
-	s.Registrar().Unregister()
-}
-
-// New creates a service with the given name, registry and options.
-func New(desc *Descriptor, options ...Option) Service {
-	return NewMetaService(desc, options...)
-}
-
-// NewMetaService creates a generic meta service with the given name
-// and use default values for other config items.
-//
-// A default messager is created with:
-//
-//  1. both BUS and RPC capabilities enabled,
-//  2. both BUS and RPC using inter-proc pattern with the same broker endpoint,
-//  3. names for BUS & RPC created from the service name with a format of
-//     {service name}-bus and {service name}-rpc
-//
-// A default register is also created associating with the default messager.
-func NewMetaService(desc *Descriptor, options ...Option) *MetaService {
-	name := desc.Name
-	domain := desc.Domain
-	reg := desc.Registry
-	if len(name) == 0 || len(reg) == 0 {
-		log.Errorln("service name/registry must not be empty")
-		return nil
-	}
-
-	s := &MetaService{
-		name:        name,
-		registry:    reg,
-		enableTrace: false,
-		//locker:      concurrent.NewSpinLock(),
-		status: &Status{
-			Name:   name,
-			Domain: domain,
-			State:  Offline,
-			Time:   box.TimeNowMs(),
-			Ready:  false,
-		},
-	}
-
-	for _, fn := range options {
-		fn(s)
-	}
-
-	if !s.initialize() {
-		return nil
-	}
-
 	return s
+}
+
+func (s *MetaService) connect() bool {
+	m, err := ipc.NewMessager(&ipc.MessagerConf{
+		BusConf: &ipc.BusConf{Name: s.name + "-bus", Type: ipc.InterProcBus, Broker: s.registry},
+		RpcConf: &ipc.RPCConf{Name: s.name + "-rpc", Type: ipc.InterProcRpc, Broker: s.registry},
+	})
+	if err != nil {
+		return false
+	}
+	s.messager = m
+	s.owned = true
+	return true
 }

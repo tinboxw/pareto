@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 type TestVector struct {
@@ -51,13 +53,10 @@ func TestEncode(t *testing.T) {
 			fmt.Println("Test Encode " + strconv.Itoa(i) + " got: " + string(dataOut))
 		}
 
-		//fmt.Println(base64.StdEncoding.EncodeToString(dataOut))
-
 		if base64.StdEncoding.EncodeToString(dataOut) != vector.value {
 			t.Error("Failed Encode for format " + strconv.Itoa(i) + " got: " + base64.StdEncoding.EncodeToString(dataOut))
 		}
 	}
-
 }
 
 func TestDecode(t *testing.T) {
@@ -103,120 +102,50 @@ func TestNormalize(t *testing.T) {
 	}
 
 	p, err := Normalize(s)
-
+	require.NoError(t, err)
 	dataOut, err := Encode(p, JSON)
-	if err != nil {
-		t.Fail()
-	}
-	fmt.Println("Test Normalize got: " + string(dataOut))
+	require.NoError(t, err)
+	require.JSONEq(t, `[
+  {"bver":5,"n":"dev123/temp","u":"degC","t":897844.67,"ut":10,"v":22.1,"s":0},
+  {"bver":5,"n":"dev123/room","u":"degC","t":897844.67,"vs":"kitchen"},
+  {"bver":5,"n":"dev123/data","u":"degC","t":897845.67,"vd":"abc"},
+  {"bver":5,"n":"dev123/ok","u":"degC","t":897845.67,"vb":true}
+]`, string(dataOut))
+}
 
-	fmt.Println(base64.StdEncoding.EncodeToString(dataOut))
-
-	if base64.StdEncoding.EncodeToString(dataOut) != "WwogIHsiYnZlciI6NSwibiI6ImRldjEyMy90ZW1wIiwidSI6ImRlZ0MiLCJ0Ijo4OTc4NDQuNjcsInV0IjoxMCwidiI6MjIuMSwicyI6MH0sCiAgeyJidmVyIjo1LCJuIjoiZGV2MTIzL3Jvb20iLCJ1IjoiZGVnQyIsInQiOjg5Nzg0NC42NywidnMiOiJraXRjaGVuIn0sCiAgeyJidmVyIjo1LCJuIjoiZGV2MTIzL2RhdGEiLCJ1IjoiZGVnQyIsInQiOjg5Nzg0NS42NywidmQiOiJhYmMifSwKICB7ImJ2ZXIiOjUsIm4iOiJkZXYxMjMvb2siLCJ1IjoiZGVnQyIsInQiOjg5Nzg0NS42NywidmIiOnRydWV9Cl0K" {
-		t.Error("Failed Normalize got: " + base64.StdEncoding.EncodeToString(dataOut))
+func TestDecodeJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		valid      bool
+	}{
+		{"malformed", " foo ", false},
+		{"object", " { \"n\":\"hi\" } ", false},
+		{"BadInputNoValue", "  [ { \"n\":\"hi\" } ] ", false},
+		{"InputNumericName", "  [ { \"n\":\"3a\", \"v\":1.0 } ] ", true},
+		{"BadInputNumericName", "  [ { \"n\":\"-3b\", \"v\":1.0 } ] ", false},
+		{"InputWeirdName", "  [ { \"n\":\"Az3-:./_\", \"v\":1.0 } ] ", true},
+		{"BadInputWeirdName", "  [ { \"n\":\"A;b\", \"v\":1.0 } ] ", false},
+		{"InputWeirdBaseName", "[ { \"bn\": \"a\" , \"n\":\"/b\" , \"v\":1.0} ] ", true},
+		{"InputSumOnly", "[ { \"n\":\"a\", \"s\":1.0 } ] ", true},
+		{"data", "[ { \"n\":\"a\", \"vd\": \"aGkgCg\" } ] ", true},
+		{"boolean", "  [ { \"n\":\"a\", \"vb\": true } ] ", true},
+		{"InputString", "  [ { \"n\":\"a\", \"vs\": \"Hi\" } ] ", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Decode([]byte(tc.data), JSON)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
 	}
 }
 
-func TestBadInput1(t *testing.T) {
-	data := []byte(" foo ")
-	_, err := Decode(data, JSON)
-	if err == nil {
-		t.Fail()
-	}
-}
-
-func TestBadInput2(t *testing.T) {
-	data := []byte(" { \"n\":\"hi\" } ")
-	_, err := Decode(data, JSON)
-	if err == nil {
-		t.Fail()
-	}
-}
-
-func TestBadInputNoValue(t *testing.T) {
-	data := []byte("  [ { \"n\":\"hi\" } ] ")
-	_, err := Decode(data, JSON)
-	if err == nil {
-		t.Fail()
-	}
-}
-
-func TestInputNumericName(t *testing.T) {
-	data := []byte("  [ { \"n\":\"3a\", \"v\":1.0 } ] ")
-	_, err := Decode(data, JSON)
-	if err != nil {
-		t.Fail()
-	}
-}
-
-func TestBadInputNumericName(t *testing.T) {
-	data := []byte("  [ { \"n\":\"-3b\", \"v\":1.0 } ] ")
-	_, err := Decode(data, JSON)
-	if err == nil {
-		t.Fail()
-	}
-}
-
-func TestInputWeirdName(t *testing.T) {
-	data := []byte("  [ { \"n\":\"Az3-:./_\", \"v\":1.0 } ] ")
-	_, err := Decode(data, JSON)
-	if err != nil {
-		t.Fail()
-	}
-}
-
-func TestBadInputWeirdName(t *testing.T) {
-	data := []byte("  [ { \"n\":\"A;b\", \"v\":1.0 } ] ")
-	_, err := Decode(data, JSON)
-	if err == nil {
-		t.Fail()
-	}
-}
-
-func TestInputWeirdBaseName(t *testing.T) {
-	data := []byte("[ { \"bn\": \"a\" , \"n\":\"/b\" , \"v\":1.0} ] ")
-	_, err := Decode(data, JSON)
-	if err != nil {
-		t.Fail()
-	}
-}
-
-func TestBadInputNumericBaseName(t *testing.T) {
-	data := []byte("[ { \"bn\": \"/3h\" , \"n\":\"i\" , \"v\":1.0} ] ")
-	_, err := Decode(data, JSON)
-	if err == nil {
-		t.Fail()
-	}
-}
-
-func TestInputSumOnly(t *testing.T) {
-	data := []byte("[ { \"n\":\"a\", \"s\":1.0 } ] ")
-	_, err := Decode(data, JSON)
-	if err != nil {
-		t.Fail()
-	}
-}
-
-func TestInputBoolean(t *testing.T) {
-	data := []byte("[ { \"n\":\"a\", \"vd\": \"aGkgCg\" } ] ")
-	_, err := Decode(data, JSON)
-	if err != nil {
-		t.Fail()
-	}
-}
-
-func TestInputData(t *testing.T) {
-	data := []byte("  [ { \"n\":\"a\", \"vb\": true } ] ")
-	_, err := Decode(data, JSON)
-	if err != nil {
-		t.Fail()
-	}
-}
-
-func TestInputString(t *testing.T) {
-	data := []byte("  [ { \"n\":\"a\", \"vs\": \"Hi\" } ] ")
-	_, err := Decode(data, JSON)
-	if err != nil {
-		t.Fail()
-	}
+func TestBaseNameWithLeadingSlash(t *testing.T) {
+	p, err := DecodeAndNormalize([]byte(`[{"bn":"/3h","n":"i","v":1.0}]`), JSON)
+	require.NoError(t, err)
+	require.Equal(t, "/3hi", p.Records[0].Name)
+	_, err = Decode([]byte(`[{"bn":"-3h","n":"i","v":1.0}]`), JSON)
+	require.ErrorIs(t, err, ErrBadChar)
 }

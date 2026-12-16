@@ -1,83 +1,69 @@
+// Package logger configures process-wide Logrus output and file rotation.
 package logger
 
 import (
+	"fmt"
+	"maps"
+	"os"
+	"regexp"
+	"strings"
+
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/natefinch/lumberjack.v2"
-	"os"
-	"strings"
 )
 
-// Options defines creation option of logger.
+// Options controls verbosity, output and rotation.
 type Options struct {
 	// "v", "vv", or "vvv"
 	Verbosity string `json:"verbosity,omitempty" yaml:"verbosity"`
 
-	// stdout/stderr or filename
+	// Use stdout, stderr (default), or a rotating file path.
 	LogFileName string `json:"logFileName,omitempty" yaml:"logFileName"`
 
-	// Max size in MB of the log file before it gets rotated. It defaults to 100MB.
-	MaxSize int `json:"maxSize,omitempty" yaml:"maxSize"`
-
-	// Max number of days to retain old log files based on the timestamp encoded in their filename.
-	//
-	// It defaults to 7 days.
-	MaxAge int `json:"maxAge,omitempty" yaml:"maxAge"`
-
-	// Max number of old log files to retain.
-	// It defaults to 3 files.
-	//
-	// Any files older than MaxAge days are deleted, regardless of MaxBackups.
-	//
-	// If MaxBackups and MaxAge are both 0, no old log files will be deleted.
+	MaxSize    int `json:"maxSize,omitempty" yaml:"maxSize"` // Rotation threshold in MB.
+	MaxAge     int `json:"maxAge,omitempty" yaml:"maxAge"`   // Retention in days.
 	MaxBackups int `json:"maxBackups,omitempty" yaml:"maxBackups"`
 }
 
-// Logger abstracts pareto logger.
+// Logger holds the options installed on the shared logger.
 type Logger struct {
 	options *Options
 }
 
-// NewLogger creates a new logger with the given options.
+// NewLogger configures Logrus. Nil options select debug output on stderr.
 func NewLogger(opt *Options) *Logger {
-	options := opt
-	if options == nil {
-		options = &Options{
-			Verbosity:   "v",
-			LogFileName: "stderr",
-		}
+	if opt == nil {
+		opt = &Options{Verbosity: "v", LogFileName: "stderr"}
 	}
-
-	l := &Logger{
-		options: options,
-	}
-
+	l := &Logger{options: opt}
 	l.setup()
 
 	return l
 }
 
 func (l *Logger) setup() {
-	// set level
-	log.SetLevel(log.InfoLevel)
-
-	if l.options.Verbosity == "v" {
-		log.SetLevel(log.DebugLevel)
-	} else if l.options.Verbosity == "vv" {
-		log.SetLevel(log.TraceLevel)
-	} else if strings.Contains(l.options.Verbosity, "vvv") {
-		log.SetLevel(log.TraceLevel)
-		log.SetReportCaller(true)
+	level := log.InfoLevel
+	v := l.options.Verbosity
+	caller := strings.Contains(v, "vvv")
+	switch {
+	case v == "v":
+		level = log.DebugLevel
+	case v == "vv" || caller:
+		level = log.TraceLevel
 	}
+	log.SetLevel(level)
+	log.SetReportCaller(caller)
+	log.SetFormatter(&textFormatter{log.TextFormatter{
+		DisableColors:   true,
+		TimestampFormat: "2006-01-02T15:04:05.000Z07:00",
+	}})
 
-	log.SetFormatter(&log.TextFormatter{
-		DisableColors: false,
-		FullTimestamp: true,
-	})
-
-	if l.options.LogFileName == "stderr" ||
-		l.options.LogFileName == "stdout" {
+	switch l.options.LogFileName {
+	case "stdout":
+		log.SetOutput(os.Stdout)
+	case "", "stderr":
 		log.SetOutput(os.Stderr)
-	} else {
+	default:
 		log.SetOutput(&lumberjack.Logger{
 			Filename:   l.options.LogFileName,
 			MaxSize:    l.options.MaxSize,
@@ -86,4 +72,37 @@ func (l *Logger) setup() {
 			Compress:   true,
 		})
 	}
+}
+
+// External errors and broker diagnostics can include credentials even when
+// callers log only metadata. Drop the whole field instead of parsing its value.
+var credential = regexp.MustCompile(`(?i)://[^/\s]+@|-----BEGIN [^-]*PRIVATE KEY|bearer\s+|(?:password|token|secret|authorization|(?:client|private)[_-]?key)["']?\s*[:=]`)
+
+type textFormatter struct{ log.TextFormatter }
+
+func (f *textFormatter) Format(entry *log.Entry) ([]byte, error) {
+	var safe log.Fields
+	for key, value := range entry.Data {
+		switch strings.ToLower(key) {
+		case "password", "token", "authorization", "secret",
+			"private_key", "privatekey", "private-key", "client_key", "clientkey", "client-key",
+			"access_token", "accesstoken", "access-token", "client_secret", "clientsecret", "client-secret":
+		case "error", "detail", "endpoint", "stderr", "url", "broker":
+			if !credential.MatchString(fmt.Sprint(value)) {
+				continue
+			}
+		default:
+			continue
+		}
+		if safe == nil {
+			safe = maps.Clone(entry.Data)
+		}
+		safe[key] = "[redacted]"
+	}
+	if safe != nil {
+		copy := *entry
+		copy.Data = safe
+		entry = &copy
+	}
+	return f.TextFormatter.Format(entry)
 }

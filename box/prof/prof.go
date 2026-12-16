@@ -1,23 +1,25 @@
+// Package prof manages CPU, heap and HTTP profiling.
 package prof
 
 import (
-	log "github.com/sirupsen/logrus"
-	"github.com/zourva/pareto/box"
 	"net/http"
+	_ "net/http/pprof" // Register the profiling handlers on the default mux.
 	"os"
 	"runtime"
 	"runtime/pprof"
 
-	// profiling
-	_ "net/http/pprof"
+	"github.com/sirupsen/logrus"
+	"github.com/zourva/pareto/box"
 )
 
-// Options defines profiler functionalities.
+var profLog = logrus.WithField("component", "prof")
+
+// Options selects the profile destinations.
 type Options struct {
 	CPUFile *os.File
 	MemFile *os.File
 
-	// http export addr, if empty, no http access
+	// Endpoint is the optional HTTP listen address.
 	Endpoint string
 }
 
@@ -27,46 +29,45 @@ type Profiler struct {
 	started bool
 }
 
-// NewProfiler creates a new profiler with the given options.
+// NewProfiler uses cpu.prof, mem.prof and localhost:6060 when opt is nil.
 func NewProfiler(opt *Options) *Profiler {
-	o := &Options{}
-
-	if opt != nil {
-		o = opt
-	} else {
+	if opt == nil {
+		opt = &Options{}
 		var err error
-		if o.CPUFile, err = os.Create("cpu.prof"); err != nil {
-			log.Fatalln("start cpu profiling failed", err)
+		if opt.CPUFile, err = os.Create("cpu.prof"); err != nil {
+			profLog.WithField("path", "cpu.prof").WithError(err).Fatal("CPU profile creation failed")
 		}
 
-		o.MemFile, err = os.Create("mem.prof")
+		opt.MemFile, err = os.Create("mem.prof")
 		if err != nil {
-			log.Fatalln("start mem profiling failed", err)
+			profLog.WithField("path", "mem.prof").WithError(err).Fatal("heap profile creation failed")
 		}
 
-		o.Endpoint = "localhost:6060"
+		opt.Endpoint = "localhost:6060"
 	}
 
-	p := &Profiler{
-		options: o,
-	}
-
-	return p
+	return &Profiler{options: opt}
 }
 
 // Start starts the profiler.
 func (p *Profiler) Start() {
+	if p.started {
+		return
+	}
 	p.commit()
 	p.started = true
 }
 
 // Stop stops the profiler.
 func (p *Profiler) Stop() {
+	if !p.started {
+		return
+	}
 	p.started = false
 
 	if p.options.CPUFile != nil {
-		_ = p.options.CPUFile.Close()
 		pprof.StopCPUProfile()
+		_ = p.options.CPUFile.Close()
 	}
 
 	if p.options.MemFile != nil {
@@ -77,45 +78,36 @@ func (p *Profiler) Stop() {
 	}
 }
 
-// WithCPUFile sets the cpu profiling file.
-// The old one, if any, will be closed.
+// WithCPUFile replaces the CPU destination before profiling starts.
 func (p *Profiler) WithCPUFile(f *os.File) {
 	if p.started {
-		log.Warnln("profiler is running already, ignored")
+		profLog.Warn("CPU profile change ignored while running")
 		return
 	}
-
-	if p.options.CPUFile != nil {
-		_ = p.options.CPUFile.Close()
-	}
-
-	if f != nil {
-		p.options.CPUFile = f
-	}
+	p.options.CPUFile = replaceFile(p.options.CPUFile, f)
 }
 
-// WithMemFile sets the memory profiling file.
-// The old one, if any, will be closed.
+// WithMemFile replaces the heap destination before profiling starts.
 func (p *Profiler) WithMemFile(f *os.File) {
 	if p.started {
-		log.Warnln("profiler is running already, ignored")
+		profLog.Warn("heap profile change ignored while running")
 		return
 	}
+	p.options.MemFile = replaceFile(p.options.MemFile, f)
+}
 
-	if p.options.MemFile != nil {
-		_ = p.options.MemFile.Close()
+func replaceFile(old, next *os.File) *os.File {
+	if old != nil && old != next {
+		_ = old.Close()
 	}
-
-	if f != nil {
-		p.options.MemFile = f
-	}
+	return next
 }
 
 // WithHTTPEndpoint sets the endpoint, which is set to
 // localhost:6060 by default.
 func (p *Profiler) WithHTTPEndpoint(ep string) {
 	if p.started {
-		log.Warnln("profiler is running already, ignored")
+		profLog.Warn("profiler endpoint change ignored while running")
 		return
 	}
 
@@ -127,32 +119,23 @@ func (p *Profiler) WithHTTPEndpoint(ep string) {
 func (p *Profiler) commit() {
 	if p.options.CPUFile != nil {
 		f := p.options.CPUFile
-		_ = f.Close()
-		pprof.StopCPUProfile()
-
 		if err := pprof.StartCPUProfile(f); err != nil {
-			log.Fatalln("start cpu profiling failed", err)
+			profLog.WithError(err).Fatal("CPU profiling failed")
 		}
 
-		log.Infoln("enable cpu profiling")
+		profLog.WithField("path", f.Name()).Info("CPU profiling enabled")
 	}
 
 	if p.options.MemFile != nil {
 		// get up-to-date statistics
 		runtime.GC()
-		//_ = pprof.WriteHeapProfile(p.options.MemFile)
-		//_ = p.options.MemFile.Close()
-
-		//f := p.options.MemFile
-
-		//_ = pprof.WriteHeapProfile(f)
-
-		log.Infoln("enable mem profiling")
+		profLog.WithField("path", p.options.MemFile.Name()).Info("heap profiling enabled")
 	}
 
-	if box.ValidateEndpoint(p.options.Endpoint) {
+	if p.options.Endpoint != "" && box.ValidateEndpoint(p.options.Endpoint) {
 		go func() {
-			log.Fatalln(http.ListenAndServe(p.options.Endpoint, nil))
+			err := http.ListenAndServe(p.options.Endpoint, nil)
+			profLog.WithField("endpoint", p.options.Endpoint).WithError(err).Fatal("profiling server stopped")
 		}()
 	}
 }

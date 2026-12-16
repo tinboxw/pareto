@@ -1,131 +1,107 @@
 package ipc
 
 import (
-	"github.com/nats-io/nats.go"
-	log "github.com/sirupsen/logrus"
-	"reflect"
+	"context"
+	"errors"
 	"sync"
+
+	"github.com/nats-io/nats.go"
 )
 
-type descriptor struct {
-	sub *nats.Subscription
-	fn  interface{}
-}
+// NatsBus delivers events over a NATS connection.
+type NatsBus struct{ *nats.Conn }
 
-// NatsBus implements the Bus interface, thus can be used as a publisher, a subscriber or both.
-// It creates a connection to a nats broker and use the connection object as
-// the underlying carrier for bus messaging patterns.
-type NatsBus struct {
-	*nats.Conn
-	conf *BusConf
-
-	subs map[string][]*descriptor // topic - array of nats.Subscription map
-	lock sync.RWMutex             // lock for the *nats.Subscription map
-}
-
-// NewNatsBus creates a Bus endpoint
-// according to the conf.
-//
-// Returns nil and any error when failed.
+// NewNatsBus opens a bus with reconnect buffering disabled.
 func NewNatsBus(conf *BusConf) (Bus, error) {
-	if len(conf.Name) == 0 {
-		conf.Name = "nats-based bus"
+	name := conf.Name
+	if name == "" {
+		name = "nats-based bus"
 	}
-
-	nc, err := nats.Connect(conf.Broker,
-		nats.Name(conf.Name),
-		nats.MaxReconnects(-1),
-		nats.ClosedHandler(func(conn *nats.Conn) {
-			id, _ := conn.GetClientID()
-			log.Infof("nats client %d connection closed", id)
-		}),
-		nats.DisconnectErrHandler(func(conn *nats.Conn, err error) {
-			id, _ := conn.GetClientID()
-			log.Infof("nats client %d disconnected: %v", id, err)
-		}),
-		nats.ReconnectHandler(func(conn *nats.Conn) {
-			id, _ := conn.GetClientID()
-			log.Infof("nats client %d reconnected", id)
-		}))
+	nc, err := connectNATS(conf.Broker, name, nats.ReconnectBufSize(-1))
 	if err != nil {
-		log.Errorln("connect to broker failed:", err)
 		return nil, err
 	}
-
-	bus := &NatsBus{
-		Conn: nc,
-		conf: conf,
-		subs: make(map[string][]*descriptor),
-		lock: sync.RWMutex{},
-	}
-
-	return bus, nil
+	return &NatsBus{Conn: nc}, nil
 }
 
-func (n *NatsBus) Publish(topic string, data []byte) error {
-	return n.Conn.Publish(topic, data)
+// Subscribe registers a handler and returns its cancellation function.
+func (n *NatsBus) Subscribe(topic string, fn Handler) (Unsubscribe, error) {
+	return n.subscribe(topic, fn, false)
 }
 
-func (n *NatsBus) Subscribe(topic string, fn Handler) error {
-	s, err := n.Conn.Subscribe(topic, func(msg *nats.Msg) {
-		//log.Debugln("recv subscribed:", msg.Data)
-		fn(msg.Data)
-	})
-
-	if err != nil {
-		return err
-	}
-
-	n.lock.Lock()
-	defer n.lock.Unlock()
-
-	//log.Tracef("subscribe to %s with %v", topic, fn)
-	n.subs[topic] = append(n.subs[topic], &descriptor{s, fn})
-
-	return nil
+// SubscribeOnce registers a handler for a single message.
+func (n *NatsBus) SubscribeOnce(topic string, fn Handler) (Unsubscribe, error) {
+	return n.subscribe(topic, fn, true)
 }
 
-func (n *NatsBus) SubscribeOnce(topic string, fn Handler) error {
-	// no need to save to n.subs since it will unsubscribe immediately
-	var err error
-	var s *nats.Subscription
-	if s, err = n.Conn.Subscribe(topic, func(msg *nats.Msg) {
-		//log.Debugln("recv subscribed:", msg.Data)
-		fn(msg.Data)
-
-		_ = s.Unsubscribe()
-	}); err != nil {
-		return err
+func (n *NatsBus) subscribe(topic string, fn Handler, once bool) (Unsubscribe, error) {
+	if fn == nil {
+		return nil, errors.New("missing subscription handler")
 	}
-
-	return nil
-}
-
-// Unsubscribe
-//
-//	This method is goroutine-safe.
-func (n *NatsBus) Unsubscribe(topic string, fn Handler) error {
-	n.lock.Lock()
-	defer n.lock.Unlock()
-
-	s, ok := n.subs[topic]
-	if !ok {
-		return nil
-	}
-
-	l := len(n.subs[topic])
-
-	for i, desc := range s {
-		ref1 := reflect.ValueOf(desc.fn)
-		ref2 := reflect.ValueOf(fn)
-		if ref1.Pointer() == ref2.Pointer() {
-			// copy & move & overwrite & nullify
-			copy(n.subs[topic][i:], n.subs[topic][i+1:])
-			n.subs[topic][l-1] = nil // or the zero value of T
-			n.subs[topic] = n.subs[topic][:l-1]
-			break
+	return subscribeNATS(n.Conn, topic, func(m *nats.Msg) {
+		// Delivery can precede Subscribe returning. Use the subscription attached to the message.
+		if once {
+			_ = m.Sub.Unsubscribe()
 		}
-	}
+		fn(m.Data)
+	})
+}
 
+func subscribeNATS(nc *nats.Conn, subject string, handler nats.MsgHandler) (Unsubscribe, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), nc.Opts.Timeout)
+	defer cancel()
+	return SubscribeNATS(ctx, nc, []string{subject}, handler)
+}
+
+// SubscribeNATS confirms a batch on one connection and cancels the entire batch on failure.
+// The context must have a deadline for the server round trip.
+func SubscribeNATS(ctx context.Context, nc *nats.Conn, subjects []string, handler nats.MsgHandler) (Unsubscribe, error) {
+	if len(subjects) == 0 || handler == nil {
+		return nil, errors.New("missing NATS subjects or handler")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if nc == nil || !nc.IsConnected() {
+		return nil, nats.ErrConnectionClosed
+	}
+	before, reconnects := nc.LastError(), nc.Stats().Reconnects
+	subs := make([]*nats.Subscription, 0, len(subjects))
+	stop := sync.OnceValue(func() error {
+		var result error
+		for _, sub := range subs {
+			if err := sub.Unsubscribe(); err != nil && !errors.Is(err, nats.ErrBadSubscription) && !errors.Is(err, nats.ErrConnectionClosed) {
+				result = errors.Join(result, err)
+			}
+		}
+		return result
+	})
+	for _, subject := range subjects {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, stop())
+		}
+		sub, err := nc.Subscribe(subject, handler)
+		if err != nil {
+			return nil, errors.Join(err, stop())
+		}
+		subs = append(subs, sub)
+	}
+	if err := confirmSubscriptions(ctx, nc, before, reconnects); err != nil {
+		return nil, errors.Join(err, stop())
+	}
+	return stop, nil
+}
+
+// A successful local Subscribe can still be rejected before the server's PONG.
+func confirmSubscriptions(ctx context.Context, nc *nats.Conn, before error, reconnects uint64) error {
+	if err := nc.FlushWithContext(ctx); err != nil {
+		return err
+	}
+	if last := nc.LastError(); last != nil && last != before {
+		return last
+	}
+	if !nc.IsConnected() || nc.Stats().Reconnects != reconnects {
+		return nats.ErrConnectionClosed
+	}
 	return nil
 }

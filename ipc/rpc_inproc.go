@@ -1,96 +1,94 @@
 package ipc
 
 import (
-	"fmt"
-	log "github.com/sirupsen/logrus"
-	"reflect"
+	"bytes"
+	"context"
+	"errors"
 	"sync"
-	"time"
 )
 
-// InProcRPCBroker holds handlers of rpc service.
-type InProcRPCBroker struct {
-	sync.Mutex
-	handlers map[string]reflect.Value
-}
-
-// Resolve get registered handler of the given name. return nil if not found.
-func (r *InProcRPCBroker) Resolve(name string, args []reflect.Value) (reflect.Value, error) {
-	return r.handlers[name], nil
-}
-
-func (r *InProcRPCBroker) register(name string, fn interface{}) {
-	r.Lock()
-	defer r.Unlock()
-
-	r.handlers[name] = reflect.ValueOf(fn)
-}
-
-// InProcRPC implements RPC interface, including both server and client.
+// InProcRPC stores handlers per instance and calls them outside the registry lock.
 type InProcRPC struct {
-	//network  string
-	//endpoint string
-	broker *InProcRPCBroker
+	mu       sync.RWMutex
+	handlers map[string]CalleeHandler
 }
 
-// Expose exposes a service by associating a function handler.
-func (r *InProcRPC) Expose(name string, fn interface{}) {
-	r.broker.register(name, fn)
+// NewInProcRPC creates an empty local registry.
+func NewInProcRPC() *InProcRPC { return &InProcRPC{handlers: make(map[string]CalleeHandler)} }
+
+// Close disables calls and releases registered handlers.
+func (r *InProcRPC) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.handlers = nil
 }
 
-func (r *InProcRPC) ExposeV2(name string, handler CalleeHandler) error {
-	// TODO: implement me.
-	return nil
+// IsClosed reports whether the endpoint has been closed.
+func (r *InProcRPC) IsClosed() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.handlers == nil
 }
 
-// Call calls an remote service identified by its name with the given args.
-func (r *InProcRPC) Call(name string, args ...interface{}) (reflect.Value, error) {
-	fn, ok := r.broker.handlers[name]
-	if !ok {
-		return reflect.Value{}, fmt.Errorf("rpc name %s not found", name)
+// Expose registers a method until the endpoint closes.
+func (r *InProcRPC) Expose(name string, handler CalleeHandler) error {
+	_, err := r.Bind(name, handler)
+	return err
+}
+
+// Bind registers a unique method. Canceling it leaves in-flight calls alone.
+func (r *InProcRPC) Bind(name string, handler CalleeHandler) (Unsubscribe, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.handlers == nil || name == "" || handler == nil || r.handlers[name] != nil {
+		return nil, errors.New("invalid or duplicate RPC registration")
 	}
+	r.handlers[name] = handler
+	// A second cancellation must not remove a later binding of the same name.
+	return sync.OnceValue(func() error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.handlers, name)
+		return nil
+	}), nil
+}
 
-	funcType := fn.Type()
-	arguments := make([]reflect.Value, len(args))
-	for i, v := range args {
-		if v == nil {
-			arguments[i] = reflect.New(funcType.In(i)).Elem()
-		} else {
-			arguments[i] = reflect.ValueOf(v)
+// Call invokes a local handler and observes cancellation while waiting.
+func (r *InProcRPC) Call(ctx context.Context, name string, data []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	handler := r.handlers[name]
+	closed := r.handlers == nil
+	r.mu.RUnlock()
+	if closed {
+		return nil, &RPCError{DeliveryFailed, "disconnected", "handler"}
+	}
+	if handler == nil {
+		return nil, &RPCError{DeliveryFailed, "no_responders", "handler"}
+	}
+	if ctx.Done() == nil {
+		return handler(data)
+	}
+	// Cancellation stops the wait. Copy data because the handler may outlive the caller.
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	body := bytes.Clone(data)
+	go func() {
+		if ctx.Err() != nil {
+			return
 		}
+		reply, err := handler(body)
+		done <- result{reply, err}
+	}()
+	select {
+	case res := <-done:
+		return res.data, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-
-	ret := fn.Call(arguments)
-	if len(ret) > 0 {
-		return ret[0], nil
-	}
-
-	return reflect.Value{}, nil
-}
-
-func (r *InProcRPC) CallV2(name string, _ []byte, _ time.Duration) ([]byte, error) {
-	_, ok := r.broker.handlers[name]
-	if !ok {
-		return nil, fmt.Errorf("rpc name %s not found", name)
-	}
-
-	// TODO: implement me.
-
-	return nil, nil
-}
-
-func NewInProcRPC(conf *RPCConf) (RPC, error) {
-	inst := &InProcRPC{
-		//network:  "unix",
-		//endpoint: env.GetExecFilePath() + "/rpc.sock",
-	}
-
-	inst.broker = &InProcRPCBroker{
-		Mutex:    sync.Mutex{},
-		handlers: make(map[string]reflect.Value),
-	}
-
-	log.Infoln("in-proc rpc service started")
-
-	return inst, nil
 }

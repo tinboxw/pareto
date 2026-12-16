@@ -1,9 +1,9 @@
+// Package service manages service lifecycles, messaging and heartbeat-based discovery.
 package service
 
-// Descriptor defines meta description info
-// needed to define a service.
+// Descriptor identifies a service and its registry address.
 type Descriptor struct {
-	Name     string `json:"name"`     // 服务名称
-	Domain   int    `json:"domain"`   // 服务归属域
-	Registry string `json:"registry"` //
+	Name     string `json:"name"`
+	Domain   int    `json:"domain"`
+	Registry string `json:"registry"`
 }

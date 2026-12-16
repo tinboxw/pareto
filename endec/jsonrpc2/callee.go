@@ -1,5 +1,6 @@
 package jsonrpc2
 
+// ChannelBinder connects channel names to transport dispatchers.
 type ChannelBinder interface {
 	// Bind binds router channels to physical impl.
 	Bind(channels map[string]Dispatcher) error
@@ -10,26 +11,17 @@ type Server struct {
 	router Router
 }
 
-// RegisterHandler registers a handler for the
-// given method, and replace the old one if exists,
-// in the default channel.
-//
-// Deprecated: Use server.Router().Register instead.
-//func (s *Server) RegisterHandler(channel, method string, handler Handler) {
-//	s.router.DefaultGroup(channel).Add(method, handler)
-//}
-
-// Serve binds to underlying router.
-//
-// NOTE: this method is not blocking.
+// Serve binds registered channels and returns without waiting for requests.
 func (s *Server) Serve() error {
 	return s.router.enableBindings()
 }
 
+// Router returns the configured router.
 func (s *Server) Router() Router {
 	return s.router
 }
 
+// NewServer creates a server backed by router.
 func NewServer(router Router) *Server {
 	return &Server{
 		router: router,

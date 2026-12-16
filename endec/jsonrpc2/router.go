@@ -1,78 +1,48 @@
 package jsonrpc2
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	log "github.com/sirupsen/logrus"
 	"runtime/debug"
+	"strings"
 	"sync"
+
+	"github.com/sirupsen/logrus"
 )
 
-// Hook should be either Interceptor or PostHandler
+// Hook is an Interceptor or a PostHandler.
 type Hook = any
 
-// Handler defines message layer handler for rpc.
+// Handler processes a single decoded request.
 type Handler = func(*RPCRequest) *RPCResponse
 
-// Interceptor defines interceptor for message handlers.
-//
-// If an interceptor returns non-nil RPCResponse, then
-// the intercepting chain will be terminated.
+// Interceptor short-circuits the remaining request hooks and handler by returning a response.
 type Interceptor = func(*RPCRequest) *RPCResponse
 
-// PostHandler defines post-handling interceptors for rpc method.
+// PostHandler receives the decoded request and response asynchronously.
 type PostHandler = func(*RPCRequest, *RPCResponse)
 
-// Dispatcher defines underlying channel message dispatcher for rpc.
+// Dispatcher processes a wire request on a bound channel.
 type Dispatcher = func(req []byte) (rsp []byte, err error)
 
+// MethodDispatcher decodes a request and invokes the selected method.
 type MethodDispatcher = func(raw []byte) (req *RPCRequest, rsp *RPCResponse)
 
-// Router defines underlying invoker of the JSON-RPC server side.
-// It has a routing arch of:
-//
-//	one Router manager
-//	 \- many Channel routers and interceptors
-//	   \- many Group routers and interceptors
-//	     \- many method Handlers
-//
-// Note: all methods are goroutine-safe.
+// Router selects the channel and method for incoming requests.
+// Configure channels and tracing before binding the transport.
 type Router interface {
-	// AddChannel adds a routing channel to the
-	// router with the given endpoint and handlers associated.
 	AddChannel(endpoint string, handlers map[string]Handler, opts ...ChannelOption) RouterChannel
-
-	// Channel returns the channel identified by name.
 	Channel(name string) RouterChannel
-
-	// Group returns or creates a routing group identified
-	// by the group name and the channel bounded to.
-	//Group(channel, group string) RouterGroup
-
-	// GetHandler returns handler for a method on the
-	// routing channel, and nil if not found.
 	GetHandler(channel, method string) (Handler, error)
-
-	// EnableTrace enables debug level req-rsp pair log printing if
-	// set to true and clipLimit will be used to clip request body
-	// and response body to the limit if needed.
-	//
-	// clipLimit is valid iff trace is enabled.
-	// Set clipLimit to 0 means no clipping.
-	// Set clipLimit <= 0 means using the default, which is 1024.
 	EnableTrace(on bool, clipLimit int)
-
-	// genMethodDispatcher generates a default dispatcher for the given channel.
-	//genMethodDispatcher(channel string) Dispatcher
-
-	//enableBindings enable binding registered channels
-	//in a delayed way.
 	enableBindings() error
 }
 
+// NewRouter creates a router for a non-nil channel binder.
 func NewRouter(binder ChannelBinder) Router {
 	if binder == nil {
-		log.Fatalln("binder must not be nil")
+		jsonrpcLog.Fatal("channel binder missing")
 		return nil
 	}
 
@@ -85,67 +55,29 @@ func NewRouter(binder ChannelBinder) Router {
 	}
 }
 
-// RouterChannel defines channel behavior for rpc.
-//
-// Note: all methods are goroutine-safe.
+// RouterChannel groups methods under an endpoint. Hook lists place channel hooks first.
 type RouterChannel interface {
-	// Channel returns endpoint of this channel.
 	Channel() string
-
-	// MethodDispatcher returns dispatcher of this channel.
 	MethodDispatcher() MethodDispatcher
-
 	SetDispatcher(dispatcher MethodDispatcher)
-
-	// Add registers handler for the given method,
-	// replaced if already exists.
 	Add(method string, handler Handler) RouterChannel
-
-	// AddMap merges a map of handlers with existing ones.
 	AddMap(handlers map[string]Handler) RouterChannel
-
-	// Remove removes handler for the given method, if any.
 	Remove(method string)
-
-	// Handler returns the handler registered for method,
-	// or nil if not exist.
 	Handler(method string) Handler
-
-	// AddInterceptors adds interceptors chained before invoking handler.
 	AddInterceptors(interceptors ...Interceptor) RouterChannel
-
-	// AddPostHandlers adds interceptors chained after invoked of handler.
 	AddPostHandlers(postHandlers ...PostHandler) RouterChannel
-
-	// Interceptors returns chained before-phase interceptors for a method handler.
 	Interceptors(method string) []Hook
-
-	// PostHandlers returns chained after-phase interceptors for a method handler.
-	// After-phase interceptors are valid iff the handler is successfully invoked.
 	PostHandlers(method string) []Hook
-
-	// Group returns group of the given name,
-	// which will be created if not exist and
-	// will be merged if already exists.
 	Group(name string, handlers map[string]Handler) RouterGroup
 }
 
-// RouterGroup defines group behavior for more than one method.
-//
-// Note: all methods are goroutine-safe.
+// RouterGroup attaches hooks to a subset of a channel's methods.
 type RouterGroup interface {
-	// Name returns name of the group.
 	Name() string
-
-	// AddInterceptors configures interceptors chained before invoking handler.
 	AddInterceptors(interceptors ...Interceptor) RouterGroup
-
-	// AddPostHandlers configures interceptors chained after invoked of handler.
 	AddPostHandlers(postHandlers ...PostHandler) RouterGroup
 }
 
-// router manages routing endpoints based
-// /service/channel/method hierarchy path.
 type router struct {
 	sync.Mutex
 	channelBearer ChannelBinder
@@ -158,35 +90,30 @@ type router struct {
 
 var _ Router = &router{}
 
-// AddChannel adds a routing channel to the
-// router with the given dispatcher.
+// AddChannel registers an endpoint or returns the existing channel.
 func (r *router) AddChannel(endpoint string, handlers map[string]Handler, opts ...ChannelOption) RouterChannel {
 	r.Lock()
 	defer r.Unlock()
 
 	channel, ok := r.channels[endpoint]
 	if ok {
-		log.Debugln("channel already exists")
+		jsonrpcLog.WithField("channel", endpoint).Debug("channel already registered")
 		return channel
 	}
 
 	c := newRouterChannel(endpoint, handlers, opts...)
 	if c.MethodDispatcher() == nil {
 		c.SetDispatcher(r.genMethodDispatcher(endpoint))
-		//log.Debugln("use default dispatcher")
 	}
-
-	// save channel
 	r.channels[endpoint] = c
-
-	// save dispatchers for binder
 	r.dispatchers[endpoint] = r.dispatcher(c)
 
-	log.Debugf("register channel %s with %d methods", endpoint, len(handlers))
+	jsonrpcLog.WithFields(logrus.Fields{"channel": endpoint, "methods": len(handlers)}).Debug("channel registered")
 
 	return c
 }
 
+// Channel returns the named channel, or nil if it has not been registered.
 func (r *router) Channel(name string) RouterChannel {
 	r.Lock()
 	defer r.Unlock()
@@ -194,6 +121,7 @@ func (r *router) Channel(name string) RouterChannel {
 	return r.getChannel(name)
 }
 
+// GetHandler looks up a method in a registered channel.
 func (r *router) GetHandler(channel, method string) (Handler, error) {
 	r.Lock()
 	defer r.Unlock()
@@ -211,6 +139,7 @@ func (r *router) GetHandler(channel, method string) (Handler, error) {
 	return h, nil
 }
 
+// EnableTrace logs envelope metadata and limits method names to clipLimit bytes.
 func (r *router) EnableTrace(on bool, clipLimit int) {
 	r.trace = on
 
@@ -221,48 +150,47 @@ func (r *router) EnableTrace(on bool, clipLimit int) {
 	r.traceClip = clipLimit
 }
 
-// dispatcher creates a dispatcher for a channel binder.
+// Dispatcher processes a wire request on a bound channel.
 func (r *router) dispatcher(c *routerChannel) Dispatcher {
 	return func(raw []byte) (data []byte, err error) {
-		method := ""
+		trace := r.trace && logrus.IsLevelEnabled(logrus.DebugLevel)
 		defer func() {
-			if r.trace {
-				log.Debugf("jsonrpc response: %s, %s", method, r.clip(string(data)))
-			}
-
 			if p := recover(); p != nil {
-				stack := debug.Stack()
-				log.Errorln("router dispatcher recovered from:", p)
-				fmt.Print("Show stack:\n", string(stack))
+				jsonrpcLog.WithFields(logrus.Fields{
+					"channel":    c.channel,
+					"panic_type": fmt.Sprintf("%T", p),
+					"stack":      string(debug.Stack()),
+				}).Error("dispatcher panic recovered")
+				rsp := NewErrorResponseWithCodeOnly(ErrServerInternal)
+				var header struct {
+					ID int `json:"id"`
+				}
+				if json.Unmarshal(raw, &header) == nil {
+					rsp.ID = header.ID
+				}
+				data, err = rsp.Marshal()
 			}
 		}()
 
-		if r.trace {
-			log.Debugf("jsonrpc request: %s", string(raw))
+		if trace {
+			jsonrpcLog.WithFields(logrus.Fields{"channel": c.channel, "bytes": len(raw)}).Debug("request received")
 		}
 
 		req, rsp := c.MethodDispatcher()(raw)
-		if req == nil {
-			if rsp != nil {
-				// rsp is expected to be an error response
-				return rsp.Marshal()
-			} else {
-				return NewErrorResponse(ErrServerInternal, "implementation error").Marshal()
-			}
+		if req != nil {
+			r.applyPostHandlers(c.PostHandlers(req.Method), req, rsp)
 		}
-
-		method = req.Method
-		r.applyPostHandlers(c.PostHandlers(method), req, rsp)
-
 		if rsp == nil {
-			return NewErrorResponse(ErrServerInternal, "implementation error").Marshal()
-		} else {
-			return rsp.Marshal()
+			rsp = NewErrorResponse(ErrServerInternal, "implementation error")
 		}
+		data, err = rsp.Marshal()
+		if trace && err == nil {
+			r.logResponse(c.channel, req, rsp, len(data))
+		}
+		return data, err
 	}
 }
 
-// DefaultDispatcher generates a default handler for the given channel.
 func (r *router) genMethodDispatcher(channel string) MethodDispatcher {
 	return func(reqRaw []byte) (req *RPCRequest, rsp *RPCResponse) {
 		// parse and validate request
@@ -294,8 +222,6 @@ func (r *router) genMethodDispatcher(channel string) MethodDispatcher {
 	}
 }
 
-// returns nil if all interceptors applied, and non-nil
-// if any error occurred and the chained calls are terminated.
 func (r *router) applyInterceptors(interceptors []Hook, req *RPCRequest) *RPCResponse {
 	for _, interceptor := range interceptors {
 		rsp := interceptor.(Interceptor)(req)
@@ -317,23 +243,33 @@ func (r *router) applyPostHandlers(handlers []Hook, req *RPCRequest, rsp *RPCRes
 
 // getChannel returns a RouterChannel of the given name.
 func (r *router) getChannel(channel string) RouterChannel {
-	if c, ok := r.channels[channel]; !ok {
-		return nil
-	} else {
+	if c := r.channels[channel]; c != nil {
 		return c
 	}
+	return nil
 }
 
 func (r *router) enableBindings() error {
 	return r.channelBearer.Bind(r.dispatchers)
 }
 
-func (r *router) clip(s string) string {
-	if len(s) > r.traceClip {
-		return s[0:r.traceClip] + "..."
+// Only allow envelope fields. Parameters, results and error text may contain credentials.
+func (r *router) logResponse(channel string, req *RPCRequest, rsp *RPCResponse, size int) {
+	fields := logrus.Fields{"channel": channel, "bytes": size}
+	if req != nil {
+		fields["request_id"] = req.ID
+		if r.traceClip > 0 {
+			method := req.Method
+			if len(method) > r.traceClip {
+				method = strings.ToValidUTF8(method[:r.traceClip], "") + "..."
+			}
+			fields["method"] = method
+		}
 	}
-
-	return s
+	if rsp.Error != nil {
+		fields["error_code"] = rsp.Error.Code
+	}
+	jsonrpcLog.WithFields(fields).Debug("response encoded")
 }
 
 type routerChannel struct {
@@ -347,8 +283,10 @@ type routerChannel struct {
 	postHandlers []Hook
 }
 
+// ChannelOption customizes a newly registered channel.
 type ChannelOption func(channel RouterChannel)
 
+// UseDispatcher overrides the default method dispatcher.
 func UseDispatcher(dispatcher MethodDispatcher) ChannelOption {
 	return func(c RouterChannel) {
 		c.SetDispatcher(dispatcher)
@@ -358,6 +296,9 @@ func UseDispatcher(dispatcher MethodDispatcher) ChannelOption {
 var _ RouterChannel = &routerChannel{}
 
 func newRouterChannel(channel string, handlers map[string]Handler, opts ...ChannelOption) *routerChannel {
+	if handlers == nil {
+		handlers = make(map[string]Handler)
+	}
 	c := &routerChannel{
 		channel:  channel,
 		handlers: handlers,
@@ -371,14 +312,19 @@ func newRouterChannel(channel string, handlers map[string]Handler, opts ...Chann
 	return c
 }
 
+// Channel returns the endpoint name.
 func (r *routerChannel) Channel() string {
 	return r.channel
 }
 
+// MethodDispatcher returns the current dispatcher.
 func (r *routerChannel) MethodDispatcher() MethodDispatcher {
+	r.RLock()
+	defer r.RUnlock()
 	return r.dispatcher
 }
 
+// Group creates or extends a named group of methods.
 func (r *routerChannel) Group(name string, handlers map[string]Handler) RouterGroup {
 	r.Lock()
 	defer r.Unlock()
@@ -389,16 +335,15 @@ func (r *routerChannel) Group(name string, handlers map[string]Handler) RouterGr
 		r.groups[name] = g
 	}
 
-	if handlers != nil {
-		for method, handler := range handlers {
-			g.handlers[method] = handler
-			r.handlers[method] = handler
-		}
+	for method, handler := range handlers {
+		g.handlers[method] = handler
+		r.handlers[method] = handler
 	}
 
 	return g
 }
 
+// SetDispatcher replaces the channel dispatcher.
 func (r *routerChannel) SetDispatcher(dispatcher MethodDispatcher) {
 	r.Lock()
 	defer r.Unlock()
@@ -406,6 +351,7 @@ func (r *routerChannel) SetDispatcher(dispatcher MethodDispatcher) {
 	r.dispatcher = dispatcher
 }
 
+// Add registers a non-nil handler.
 func (r *routerChannel) Add(method string, handler Handler) RouterChannel {
 	r.Lock()
 	defer r.Unlock()
@@ -417,31 +363,26 @@ func (r *routerChannel) Add(method string, handler Handler) RouterChannel {
 	return r
 }
 
+// Handler returns the registered handler or nil.
 func (r *routerChannel) Handler(method string) Handler {
-	r.Lock()
-	defer r.Unlock()
-
-	if h, ok := r.handlers[method]; !ok {
-		return nil
-	} else {
-		return h
-	}
+	r.RLock()
+	defer r.RUnlock()
+	return r.handlers[method]
 }
 
-// AddMap merge handlers into the routing table.
+// AddMap merges handlers into the routing table.
 func (r *routerChannel) AddMap(handlers map[string]Handler) RouterChannel {
 	r.Lock()
 	defer r.Unlock()
 
-	if handlers != nil {
-		for k, v := range handlers {
-			r.handlers[k] = v
-		}
+	for k, v := range handlers {
+		r.handlers[k] = v
 	}
 
 	return r
 }
 
+// Remove unregisters a method.
 func (r *routerChannel) Remove(method string) {
 	r.Lock()
 	defer r.Unlock()
@@ -449,6 +390,7 @@ func (r *routerChannel) Remove(method string) {
 	delete(r.handlers, method)
 }
 
+// AddInterceptors appends non-nil request hooks in registration order.
 func (r *routerChannel) AddInterceptors(interceptors ...Interceptor) RouterChannel {
 	r.Lock()
 	defer r.Unlock()
@@ -459,12 +401,14 @@ func (r *routerChannel) AddInterceptors(interceptors ...Interceptor) RouterChann
 		}
 	}
 
-	log.Debugf("add %d intercepotrs up to %d for channel %s",
-		len(interceptors), len(r.interceptors), r.channel)
+	jsonrpcLog.WithFields(logrus.Fields{
+		"channel": r.channel, "added": len(interceptors), "total": len(r.interceptors),
+	}).Debug("interceptors added")
 
 	return r
 }
 
+// AddPostHandlers appends non-nil response hooks in registration order.
 func (r *routerChannel) AddPostHandlers(postHandlers ...PostHandler) RouterChannel {
 	r.Lock()
 	defer r.Unlock()
@@ -475,72 +419,45 @@ func (r *routerChannel) AddPostHandlers(postHandlers ...PostHandler) RouterChann
 		}
 	}
 
-	log.Debugf("add %d post handlers up to %d for channel %s",
-		len(postHandlers), len(r.postHandlers), r.channel)
+	jsonrpcLog.WithFields(logrus.Fields{
+		"channel": r.channel, "added": len(postHandlers), "total": len(r.postHandlers),
+	}).Debug("post handlers added")
 
 	return r
 }
 
+// Interceptors returns a snapshot of the request hooks for method.
 func (r *routerChannel) Interceptors(method string) []Hook {
-	return r.extractHooks(method, r.interceptors,
-		func(group *routerGroup) []Hook {
-			var interceptors []Hook
-			for _, ai := range group.interceptors {
-				interceptors = append(interceptors, ai)
-			}
-
-			return interceptors
-		})
+	return r.hooks(method, false)
 }
 
+// PostHandlers returns a snapshot of the response hooks for method.
 func (r *routerChannel) PostHandlers(method string) []Hook {
-	return r.extractHooks(method, r.postHandlers,
-		func(group *routerGroup) []Hook {
-			var handlers []Hook
-			for _, ai := range group.postHandlers {
-				handlers = append(handlers, ai)
-			}
-
-			return handlers
-		})
+	return r.hooks(method, true)
 }
 
-func (r *routerChannel) extractHooks(method string, from []Hook,
-	groupExtractor func(*routerGroup) []Hook) []Hook {
-	r.Lock()
-	defer r.Unlock()
-
-	var hooks []Hook
-
-	// extract global hooks
-	for _, interceptor := range from {
-		hooks = append(hooks, interceptor)
+// Take a snapshot before invoking user code. Group membership belongs to the
+// channel, while each group owns its hook slices.
+func (r *routerChannel) hooks(method string, post bool) []Hook {
+	r.RLock()
+	defer r.RUnlock()
+	channel := r.interceptors
+	if post {
+		channel = r.postHandlers
 	}
-
-	// extract group level hooks.
-	// all hooks of groups containing
-	// the method will be extracted.
-	for _, group := range r.groups {
-		if group == nil {
+	hooks := append([]Hook(nil), channel...)
+	for _, g := range r.groups {
+		if _, ok := g.handlers[method]; !ok {
 			continue
 		}
-
-		for name := range group.handlers {
-			if method != name {
-				continue
-			}
-
-			gh := groupExtractor(group)
-			if len(gh) > 0 {
-				hooks = append(hooks, gh...)
-			}
-
-			// quit group extraction when found
-			// since method is unique within a group
-			break
+		g.Lock()
+		if post {
+			hooks = append(hooks, g.postHandlers...)
+		} else {
+			hooks = append(hooks, g.interceptors...)
 		}
+		g.Unlock()
 	}
-
 	return hooks
 }
 
@@ -556,15 +473,10 @@ type routerGroup struct {
 var _ RouterGroup = &routerGroup{}
 
 func newRouterGroup(name string) *routerGroup {
-	g := &routerGroup{
-		name:         name,
-		handlers:     make(map[string]Handler),
-		interceptors: []Hook{},
-		postHandlers: []Hook{},
-	}
-	return g
+	return &routerGroup{name: name, handlers: make(map[string]Handler)}
 }
 
+// AddInterceptors appends non-nil request hooks in registration order.
 func (r *routerGroup) AddInterceptors(interceptors ...Interceptor) RouterGroup {
 	r.Lock()
 	defer r.Unlock()
@@ -578,6 +490,7 @@ func (r *routerGroup) AddInterceptors(interceptors ...Interceptor) RouterGroup {
 	return r
 }
 
+// AddPostHandlers appends non-nil response hooks in registration order.
 func (r *routerGroup) AddPostHandlers(postHandlers ...PostHandler) RouterGroup {
 	r.Lock()
 	defer r.Unlock()
@@ -591,6 +504,7 @@ func (r *routerGroup) AddPostHandlers(postHandlers ...PostHandler) RouterGroup {
 	return r
 }
 
+// Name returns the group name.
 func (r *routerGroup) Name() string {
 	return r.name
 }

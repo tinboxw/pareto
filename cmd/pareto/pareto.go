@@ -1,18 +1,18 @@
+// Package main implements the pareto application management command.
 package main
 
 import (
 	"fmt"
-	"github.com/spf13/cobra"
 	"os"
+
+	"github.com/spf13/cobra"
 )
 
 var rootCmd = &cobra.Command{
 	Use:   "pareto",
 	Short: "pareto command line interface",
 	Long:  `pareto is a CLI tool for managing pareto applications`,
-	Run: func(cmd *cobra.Command, args []string) {
-		//
-	},
+	Run:   func(cmd *cobra.Command, args []string) {},
 }
 
 func main() {

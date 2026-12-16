@@ -1,41 +1,34 @@
 package box
 
 import (
-	log "github.com/sirupsen/logrus"
 	"net"
 	"strconv"
 	"strings"
 )
 
-// ValidateEndpoint checks the given ep if it's in format of "host:port".
+// ValidateEndpoint checks for an empty endpoint, a leading colon, or multiple colons.
 func ValidateEndpoint(ep string) bool {
 	if len(ep) == 0 {
-		log.Errorln("invalid endpoint address")
+		boxLog.Error("empty endpoint address")
 		return false
 	}
 
-	if strings.Count(ep, ":") > 1 {
-		log.Errorf("invalid endpoint address %s, should be the format of host:port", ep)
-		return false
-	}
-
-	if strings.Index(ep, ":") == 0 {
-		log.Errorf("invalid endpoint address %s, should be the format of host:port", ep)
+	if strings.HasPrefix(ep, ":") || strings.Count(ep, ":") > 1 {
+		boxLog.WithField("endpoint", ep).Error("invalid endpoint address")
 		return false
 	}
 
 	return true
 }
 
-// ParseUDPAddr parses the given ep, which should be in format "host:port",
-// to a three elements tuple <host, port, net.UDPAddr>.
+// ParseUDPAddr splits a host:port pair. The caller must supply the colon.
 func ParseUDPAddr(endpoint string) (string, int, *net.UDPAddr) {
 	ss := strings.Split(endpoint, ":")
 	host := ss[0]
 	port, _ := strconv.ParseInt(ss[1], 10, 32)
 
 	return host, int(port), &net.UDPAddr{
-		IP:   net.ParseIP(ss[0]),
+		IP:   net.ParseIP(host),
 		Port: int(port),
 	}
 }

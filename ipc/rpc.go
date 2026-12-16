@@ -1,82 +1,46 @@
 package ipc
 
 import (
+	"context"
 	"errors"
-	log "github.com/sirupsen/logrus"
-	"reflect"
-	"time"
 )
 
-// CalleeHandler abstracts the RPC server side universal handler.
-type CalleeHandler = func(data []byte) ([]byte, error)
+// CalleeHandler processes a request and returns a reply or an error.
+type CalleeHandler = func([]byte) ([]byte, error)
 
-// RPCServer defines callee side of an RPC service.
-type RPCServer interface {
-	//Expose register a method to rpc server by associating a function handler.
-	Expose(name string, fn interface{})
-
-	//ExposeV2 register a method to rpc server by associating a handler.
-	//Serialization based style.
-	ExposeV2(name string, handler CalleeHandler) error
-}
-
-// RPCClient defines caller side of an RPC service.
-type RPCClient interface {
-	//Call calls a remote method identified by its name with the given args.
-	Call(name string, args ...interface{}) (reflect.Value, error)
-
-	//CallV2 calls a remote service identified by its name with the given args
-	//and expects response data or error, in the time limited by timeout.
-	CallV2(name string, data []byte, timeout time.Duration) ([]byte, error)
-}
-
-// RPC implements both sides of RPC service.
+// RPC exposes handlers and calls methods with caller-supplied deadlines.
 type RPC interface {
-	RPCServer
-	RPCClient
+	// Expose serves a method for the lifetime of the connection.
+	Expose(name string, handler CalleeHandler) error
+	// Bind returns a cancellation function for this registration only.
+	Bind(name string, handler CalleeHandler) (Unsubscribe, error)
+	Call(ctx context.Context, name string, data []byte) ([]byte, error)
+	Close()
 }
 
+// RpcType selects the request transport.
 type RpcType int
 
+// RPC transports.
 const (
 	InterProcRpc RpcType = iota + 1
 	InnerProcRpc
 )
 
+// RPCConf names the client and its optional NATS broker.
 type RPCConf struct {
-	//Name of the RPC stream, optional but recommended.
-	Name string
-
-	//Type defines the carrier used to exchange RPC messages.
-	Type RpcType
-
-	//Broker is the address used as a mediator-pattern endpoint.
+	Name   string
+	Type   RpcType
 	Broker string
 }
 
-// NewRPC creates a bidirectional RPC-pattern messager.
+// NewRPC creates a request endpoint. A nil configuration selects local calls.
 func NewRPC(conf *RPCConf) (RPC, error) {
-	if conf == nil {
-		conf = &RPCConf{
-			Type:   InnerProcRpc,
-			Broker: "",
-		}
-	} else {
-		if conf.Type == InterProcRpc {
-			// broker address must be provided
-			if len(conf.Broker) == 0 {
-				log.Errorln("broker address is necessary when rpc type is inter-proc")
-				return nil, errors.New("broker address is invalid")
-			}
-		}
+	if conf == nil || conf.Type == InnerProcRpc {
+		return NewInProcRPC(), nil
 	}
-
-	switch conf.Type {
-	case InterProcRpc:
-		return NewNatsRPC(conf)
-	case InnerProcRpc:
-		fallthrough
-	default:
-		return NewInProcRPC(conf)
+	if conf.Type != InterProcRpc || conf.Broker == "" {
+		return nil, errors.New("invalid RPC configuration")
 	}
+	return NewNatsRPC(conf)
 }
