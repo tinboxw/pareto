@@ -176,6 +176,14 @@ func subscribeMQTT(ctx context.Context, client *mqttSession, topics map[string]b
 	return client.Subscribe(ctx, topics)
 }
 
+// SessionDone closes when the current connection ends. It returns nil until subscriptions are ready.
+func (c *MQTT) SessionDone() <-chan struct{} {
+	if client := c.online.Load(); client != nil {
+		return client.Done()
+	}
+	return nil
+}
+
 // ReadyEvents coalesces notifications for the initial connection and successful restores.
 func (c *MQTT) ReadyEvents() (<-chan struct{}, func()) {
 	events := make(chan struct{}, 1)

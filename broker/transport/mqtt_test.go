@@ -224,9 +224,18 @@ func TestMQTTPublishWaitsForSubscriptionRestore(t *testing.T) {
 	if _, err := client.Subscribe(ctx, map[string]byte{topic: 1}, func(transport.Message) {}); err != nil {
 		t.Fatal(err)
 	}
+	first := client.SessionDone()
 	close(drop)
 	if err := wait(restoring); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case <-first:
+	default:
+		t.Fatal("lost session still active")
+	}
+	if client.SessionDone() != nil {
+		t.Fatal("new session exposed before SUBACK")
 	}
 	if err := client.Publish(ctx, transport.Publication{Address: topic, Data: []byte("too early")}); err == nil || !strings.Contains(err.Error(), "subscriptions are not ready") {
 		t.Fatalf("publication while waiting for SUBACK: %v", err)
