@@ -2,8 +2,11 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
+
+	"github.com/nats-io/nats.go"
 )
 
 // Registrar publishes service heartbeats and queries the registry.
@@ -54,7 +57,7 @@ func periodic(interval time.Duration, run func()) func() {
 // Register loads a snapshot for recovery unless this service is the registry.
 func (r *registrar) Register() bool {
 	if r.service.Name() != Registry {
-		r.list = r.QueryStatusList(nil)
+		r.list = r.queryStatusList(nil, true)
 	}
 	return true
 }
@@ -170,13 +173,23 @@ func (r *registrar) QueryStatus(name string) *Status {
 
 // QueryStatusList returns snapshots for known names, or all snapshots for an empty selection.
 func (r *registrar) QueryStatusList(namesWhitelist []string) *StatusList {
+	return r.queryStatusList(namesWhitelist, false)
+}
+
+func (r *registrar) queryStatusList(namesWhitelist []string, recovery bool) *StatusList {
 	client := r.service.RpcClient()
 
 	req := &QueryStatusListReq{Observed: append([]string(nil), namesWhitelist...)}
 
 	rsp, err := client.Invoke(EndpointServiceInfo, QueryStatusList, StatusQueryTimeout*time.Second, req)
 	if err != nil {
-		serviceLog.WithField("services", namesWhitelist).WithError(err).Warn("status list query failed")
+		entry := serviceLog.WithField("service", r.service.Name()).WithField("subject", EndpointServiceInfo)
+		// The recovery snapshot is optional. Explicit queries still report a missing registry.
+		if recovery && errors.Is(err, nats.ErrNoResponders) {
+			entry.WithField("reason", "no_responders").Debug("registry snapshot unavailable")
+		} else {
+			entry.WithField("services", namesWhitelist).WithError(err).Warn("status list query failed")
+		}
 		return nil
 	}
 
