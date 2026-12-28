@@ -47,15 +47,24 @@ func TestMQTTBoundedDispatch(t *testing.T) {
 			t.Fatal("request workers blocked")
 		}
 	}
-	for range mqttQueueSize + 1 {
+	const excess = 53
+	for range mqttQueueSize + excess {
 		client.enqueue(session, req)
 	}
-	select {
-	case err := <-overload:
-		require.True(t, errors.Is(err, ErrMQTTOverloaded))
-	case <-ctx.Done():
-		t.Fatal("queue overflow not reported")
+	var dropped uint64
+	for dropped < excess {
+		select {
+		case err := <-overload:
+			require.ErrorIs(t, err, ErrMQTTOverloaded)
+			var full *MQTTQueueOverflow
+			require.True(t, errors.As(err, &full))
+			require.Positive(t, full.Dropped)
+			dropped += full.Dropped
+		case <-ctx.Done():
+			t.Fatalf("only %d drops reported", dropped)
+		}
 	}
+	require.Equal(t, uint64(excess), dropped)
 	require.Empty(t, started)
 	client.enqueue(session, Message{Address: "reply", CorrelationData: []byte("id")})
 	select {
@@ -73,5 +82,35 @@ func TestMQTTBoundedDispatch(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("events blocked by requests")
 		}
+	}
+}
+
+func TestMQTTDispatchRetainsQueueEntryTime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	session := new(mqttSession)
+	release := make(chan struct{})
+	got := make(chan time.Time, 1)
+	c := &MQTT{ctx: ctx, subs: map[string]mqttSubscription{
+		"hold": {handler: func(Message) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}},
+		"next": {handler: func(m Message) { got <- m.ReceivedAt }},
+	}}
+	c.online.Store(session)
+	c.startDispatch(nil)
+	defer func() { cancel(); c.dispatch.workers.Wait() }()
+	c.enqueue(session, Message{Address: "hold"})
+	before := time.Now()
+	c.enqueue(session, Message{Address: "next"})
+	after := time.Now()
+	close(release)
+	select {
+	case at := <-got:
+		require.False(t, at.Before(before) || at.After(after))
+	case <-ctx.Done():
+		t.Fatal("queued event was not delivered")
 	}
 }

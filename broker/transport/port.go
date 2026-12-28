@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Publication describes an outgoing payload and optional MQTT 5 properties.
@@ -21,6 +22,8 @@ type Publication struct {
 
 // Message contains an incoming payload and transport metadata.
 type Message struct {
+	// ReceivedAt records local MQTT queue entry. Other transports leave it zero.
+	ReceivedAt time.Time `json:"-"`
 	// Respond is local to a NATS request. Never forward the reply inbox.
 	Respond         func([]byte) error
 	Address         string

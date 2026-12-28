@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const (
@@ -19,6 +21,7 @@ type mqttDelivery struct {
 type mqttDispatch struct {
 	events, requests, replies chan mqttDelivery
 	overload                  chan struct{}
+	dropped                   atomic.Uint64
 	workers                   sync.WaitGroup
 }
 
@@ -35,7 +38,9 @@ func (c *MQTT) startDispatch(onError func(error)) {
 			case <-c.ctx.Done():
 				return
 			case <-d.overload:
-				report(onError, ErrMQTTOverloaded)
+				if n := d.dropped.Swap(0); n > 0 {
+					report(onError, &MQTTQueueOverflow{Dropped: n})
+				}
 			}
 		}
 	}()
@@ -63,8 +68,16 @@ func (c *MQTT) listenMQTT(n int) chan mqttDelivery {
 // ErrMQTTOverloaded signals that a full dispatch queue dropped a message.
 var ErrMQTTOverloaded = errors.New("MQTT receive queue full, message dropped")
 
+// MQTTQueueOverflow counts coalesced drops across all queues of one client.
+// No message has been decoded or attributed to a device at this point.
+type MQTTQueueOverflow struct{ Dropped uint64 }
+
+func (e *MQTTQueueOverflow) Error() string { return ErrMQTTOverloaded.Error() }
+func (e *MQTTQueueOverflow) Unwrap() error { return ErrMQTTOverloaded }
+
 // Never block the Paho reader. Drop excess messages and coalesce overload reports.
 func (c *MQTT) enqueue(session *mqttSession, m Message) {
+	m.ReceivedAt = time.Now()
 	d := &c.dispatch
 	queue := d.events
 	if m.ResponseTopic != "" {
@@ -75,6 +88,7 @@ func (c *MQTT) enqueue(session *mqttSession, m Message) {
 	select {
 	case queue <- mqttDelivery{session, m}:
 	default:
+		d.dropped.Add(1)
 		select {
 		case d.overload <- struct{}{}:
 		default:
