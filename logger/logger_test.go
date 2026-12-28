@@ -6,13 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-func TestLoggerSettings(t *testing.T) {
+func standardLoggerForTest(t *testing.T) *logrus.Logger {
+	t.Helper()
 	l := logrus.StandardLogger()
 	level, caller, output, formatter := l.GetLevel(), l.ReportCaller, l.Out, l.Formatter
 	t.Cleanup(func() {
@@ -21,7 +23,11 @@ func TestLoggerSettings(t *testing.T) {
 		l.SetOutput(output)
 		l.SetFormatter(formatter)
 	})
+	return l
+}
 
+func TestLoggerSettings(t *testing.T) {
+	l := standardLoggerForTest(t)
 	for _, tc := range []struct {
 		options *Options
 		out     *os.File
@@ -64,5 +70,42 @@ func TestLoggerSettings(t *testing.T) {
 
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Regexp(t, `^time="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(Z|[+-]\d\d:\d\d)" level=error msg="test failed" component=test error="first\\nsecond"\n$`, string(data))
+	require.Regexp(t, `^time="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(Z|[+-]\d\d:\d\d)" level=error component=test msg="test failed" error="first\\nsecond"\n$`, string(data))
+}
+
+func TestTextFieldOrder(t *testing.T) {
+	l := standardLoggerForTest(t)
+	NewLogger(&Options{Verbosity: "vv"})
+	var out bytes.Buffer
+	l.SetOutput(&out)
+	entry := l.WithTime(time.Date(2026, 12, 28, 6, 59, 55, 0, time.UTC))
+	const prefix = `time="2026-12-28T06:59:55.000Z" level=`
+
+	entry.WithFields(logrus.Fields{
+		"component": "agent", "event": "message_forwarded", "route_id": "BusinessUp",
+		"op": "mqtt_receive", "channel": "training", "payload_bytes": 358,
+		"message_id": 42, "correlation_id": 41, "device_id": "car",
+	}).Trace("message forwarded")
+	require.Equal(t, prefix+"trace component=agent route_id=BusinessUp op=mqtt_receive channel=training "+
+		`event=message_forwarded msg="message forwarded" payload_bytes=358 `+
+		"message_id=42 correlation_id=41 device_id=car\n", out.String())
+
+	out.Reset()
+	entry.WithFields(logrus.Fields{
+		"component": "accessor", "event": "device_renew_failed", "route_id": "DeviceRenew",
+		"phase": "renew", "reason": "timeout", "session_id": 7, "device_id": "car",
+		"zone": "west", "attempt": 2,
+	}).WithError(errors.New("timed out")).Warn("renew failed")
+	require.Equal(t, prefix+"warning component=accessor route_id=DeviceRenew phase=renew "+
+		`event=device_renew_failed msg="renew failed" reason=timeout error="timed out" `+
+		"session_id=7 device_id=car attempt=2 zone=west\n", out.String())
+
+	out.Reset()
+	entry.WithFields(logrus.Fields{
+		"component": "agent", "event": "telemetry_summary", "route_id": "VehicleStatus",
+		"interval": "30s", "success": 30, "failure": 0, "device_id": "car",
+	}).Debug("agent telemetry summary")
+	require.Equal(t, prefix+"debug component=agent route_id=VehicleStatus "+
+		`event=telemetry_summary msg="agent telemetry summary" `+
+		"interval=30s success=30 failure=0 device_id=car\n", out.String())
 }

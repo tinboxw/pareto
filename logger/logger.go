@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -56,6 +57,7 @@ func (l *Logger) setup() {
 	log.SetFormatter(&textFormatter{log.TextFormatter{
 		DisableColors:   true,
 		TimestampFormat: "2006-01-02T15:04:05.000Z07:00",
+		SortingFunc:     sortTextFields,
 	}})
 
 	switch l.options.LogFileName {
@@ -72,6 +74,22 @@ func (l *Logger) setup() {
 			Compress:   true,
 		})
 	}
+}
+
+// Keep routing and results ahead of long identifiers. Logrus includes its
+// built-in fields in the key list when colors are disabled.
+func sortTextFields(keys []string) {
+	for _, key := range [...]string{
+		"time", "level", "component", "route_id", "op", "channel", "phase", "event", "msg",
+		"interval", "success", "failure", "payload_bytes", "reason", "error",
+		"message_id", "correlation_id", "session_id", "device_id",
+	} {
+		if i := slices.Index(keys, key); i >= 0 {
+			keys[0], keys[i] = keys[i], keys[0]
+			keys = keys[1:]
+		}
+	}
+	slices.Sort(keys)
 }
 
 // External errors and broker diagnostics can include credentials even when
